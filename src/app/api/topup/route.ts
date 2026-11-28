@@ -3,9 +3,10 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { createGatewayTransaction, extractGatewayPaymentNumber, isGatewayConfigured, GatewayError, GATEWAY_PROVIDER, GATEWAY_METHODS } from "@/lib/midtrans";
+import { createGatewayTransaction, extractGatewayPaymentNumber, isGatewayConfigured, GatewayError, GATEWAY_PROVIDER, GATEWAY_METHODS, type GatewayMethod } from "@/lib/midtrans";
 import { calculateTopupFee, FEE_FORMULA_VERSION, toChannelFeeInput, type FeeBreakdown } from "@/lib/topup-fee";
 import { checkKycLimit } from "@/lib/kyc-limits-server";
+import { paymentMethodLabel } from "@/lib/labels";
 
 // Midtrans Core API: QRIS + Virtual Account bca/bni/bri/permata.
 const METHODS = GATEWAY_METHODS;
@@ -81,9 +82,10 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   // Validasi env di awal. Yang dilog hanya true/false — tidak pernah nilainya.
   const serverKeySet = Boolean(String(process.env.MIDTRANS_SERVER_KEY || "").trim());
+  const clientKeySet = Boolean(String(process.env.MIDTRANS_CLIENT_KEY || "").trim());
   const modeSet = ["true", "1", "yes", "false", "0", "no"].includes(String(process.env.MIDTRANS_IS_PRODUCTION || "").trim().toLowerCase());
   if (!serverKeySet || !modeSet) {
-    console.error("[topup] env Midtrans belum diset", JSON.stringify({ server_key_set: serverKeySet, is_production_set: modeSet }));
+    console.error("[topup] env Midtrans belum diset", JSON.stringify({ server_key_set: serverKeySet, client_key_set: clientKeySet, is_production_set: modeSet }));
     return NextResponse.json({ ok: false, error: "Konfigurasi pembayaran belum lengkap", code: "GATEWAY_NOT_CONFIGURED" }, { status: 500 });
   }
 
@@ -92,6 +94,7 @@ export async function POST(request: Request) {
   let step = "auth";
   let orderId: string | null = null;
   let topupId: string | null = null;
+  let chargeMethod: GatewayMethod | null = null;
   try {
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) return NextResponse.json({ ok: false, error: "Silakan login terlebih dahulu.", code: "UNAUTHENTICATED" }, { status: 401 });
@@ -111,13 +114,14 @@ export async function POST(request: Request) {
       console.error("[topup] input tidak valid", JSON.stringify({ step, issues }));
       return NextResponse.json(
         methodInvalid
-          ? { ok: false, error: "Metode pembayaran ini sedang tidak tersedia, silakan pilih metode lain.", code: "METHOD_UNAVAILABLE" }
+          ? { ok: false, error: "Metode pembayaran tidak dikenali. Muat ulang halaman lalu pilih metode yang tersedia.", code: "METHOD_UNAVAILABLE" }
           : { ok: false, error: "Nominal Top Up tidak valid. Periksa kembali nominal yang dimasukkan.", code: "INVALID_INPUT" },
         { status: 400 }
       );
     }
 
     const { amount, method, idempotency_key } = parsed.data;
+    chargeMethod = method;
     const deadlineMinutes = await getDeadlineMinutes(admin);
     // Expire stale unpaid top-up before enforcing the one-active-top-up rule.
     step = "check_active_topup";
@@ -232,25 +236,40 @@ export async function POST(request: Request) {
     if (topupId) {
       await admin.from("topups").update({ status: "CANCELLED", updated_at: new Date().toISOString() }).eq("id", topupId).eq("status", "PENDING");
     }
-    if (error instanceof GatewayError && error.kind === "TIMEOUT") {
-      console.error("[topup] timeout ke Midtrans", JSON.stringify({ step, order_id: orderId }));
-      return NextResponse.json({ ok: false, error: "Gateway pembayaran lambat merespons, coba lagi", code: "GATEWAY_TIMEOUT" }, { status: 504 });
-    }
-    // Log tanpa kredensial & tanpa data pribadi user: hanya step, order_id,
-    // dan status dari respons Midtrans.
+    // Log tanpa kredensial & tanpa data pribadi user: hanya konteks charge,
+    // status Midtrans, dan body respons yang sudah disanitasi.
     const gateway = error instanceof GatewayError ? error : null;
     console.error("[topup] gagal", JSON.stringify({
       step,
       order_id: orderId,
+      payment_method: chargeMethod,
+      payment_type: gateway?.paymentType ?? null,
+      bank: gateway?.bank ?? null,
+      environment: gateway?.environment ?? null,
+      endpoint: gateway?.endpoint ?? null,
+      server_key_set: serverKeySet,
+      client_key_set: clientKeySet,
       http_status: gateway?.httpStatus ?? null,
       status_code: gateway?.statusCode ?? null,
       status_message: gateway?.statusMessage ?? null,
+      response_body: gateway?.responseBody ?? null,
       error: gateway ? null : error instanceof Error ? error.message : String(error),
     }));
     const midtransCode = Number(gateway?.statusCode);
-    if (midtransCode === 401) return NextResponse.json({ ok: false, error: "Kunci pembayaran tidak valid", code: "GATEWAY_AUTH_INVALID" }, { status: 502 });
-    if (midtransCode === 402) return NextResponse.json({ ok: false, error: "Metode pembayaran ini sedang tidak tersedia, silakan pilih metode lain.", code: "GATEWAY_METHOD_INACTIVE" }, { status: 502 });
+    if (gateway?.kind === "TIMEOUT") return NextResponse.json({ ok: false, error: "Penyedia pembayaran lambat merespons, coba lagi", code: "GATEWAY_TIMEOUT" }, { status: 504 });
+    if (gateway?.kind === "UNREACHABLE") return NextResponse.json({ ok: false, error: "Tidak dapat terhubung ke penyedia pembayaran. Periksa koneksi lalu coba lagi.", code: "GATEWAY_UNREACHABLE" }, { status: 502 });
+    if (midtransCode === 401) return NextResponse.json({ ok: false, error: "Konfigurasi pembayaran belum valid. Silakan hubungi admin.", code: "GATEWAY_AUTH_INVALID" }, { status: 502 });
+    if (midtransCode === 402) {
+      const methodLabel = paymentMethodLabel(chargeMethod);
+      return NextResponse.json({ ok: false, error: `Pembayaran melalui ${methodLabel} belum diaktifkan pada akun pembayaran kami. Silakan pilih metode lain atau hubungi admin.`, code: "GATEWAY_METHOD_INACTIVE" }, { status: 502 });
+    }
     if (midtransCode === 406) return NextResponse.json({ ok: false, error: "Transaksi duplikat, coba lagi", code: "GATEWAY_DUPLICATE" }, { status: 502 });
+    if (midtransCode === 400) return NextResponse.json({ ok: false, error: "Data transaksi ditolak oleh penyedia pembayaran. Periksa nominal atau pilih metode lain.", code: "GATEWAY_VALIDATION" }, { status: 502 });
+    if (midtransCode === 404) return NextResponse.json({ ok: false, error: "Transaksi tidak ditemukan di penyedia pembayaran. Silakan coba lagi.", code: "GATEWAY_NOT_FOUND" }, { status: 502 });
+    if (midtransCode === 407) return NextResponse.json({ ok: false, error: "Batas waktu pembayaran telah berakhir. Silakan buat Top Up baru.", code: "GATEWAY_EXPIRED" }, { status: 502 });
+    if (midtransCode === 410) return NextResponse.json({ ok: false, error: "Pembayaran ditolak untuk transaksi ini. Silakan pilih metode lain.", code: "GATEWAY_ACCOUNT_BLOCKED" }, { status: 502 });
+    if (midtransCode === 429) return NextResponse.json({ ok: false, error: "Penyedia pembayaran sedang membatasi permintaan. Mohon tunggu sebentar lalu coba lagi.", code: "GATEWAY_RATE_LIMITED" }, { status: 502 });
+    if (midtransCode === 202) return NextResponse.json({ ok: false, error: "Transaksi ditolak oleh penyedia pembayaran. Silakan pilih metode lain.", code: "GATEWAY_DENIED" }, { status: 502 });
     return NextResponse.json({ ok: false, error: "Permintaan pembayaran ditolak, coba metode lain", code: "GATEWAY_REJECTED" }, { status: 502 });
   }
 }

@@ -34,6 +34,8 @@ const MAX_QR_IMAGE_BYTES = 200 * 1024;
 const DEFAULT_EXPIRY_MINUTES = 60;
 // Default kedaluwarsa Virtual Account Midtrans adalah 24 jam.
 const DEFAULT_VA_EXPIRY_MINUTES = 1440;
+const MAX_RESPONSE_BODY_CHARS = 4000;
+const SENSITIVE_RESPONSE_KEY = /authorization|credential|server.?key|client.?key|api.?key|token|signature|secret|password|customer|email|phone|msisdn|card|account|va.?number|payment.?number|qr.?string|bill.?key|biller|url/i;
 
 export const GATEWAY_PROVIDER = "midtrans";
 
@@ -149,6 +151,7 @@ export type MidtransError = {
   message_debug: string;
   httpStatus: number | null;
   statusCode: number | null;
+  responseBody: string | null;
 };
 
 export type MidtransResult<T> = { success: true; data: T } | MidtransError;
@@ -165,7 +168,7 @@ const FRIENDLY: Record<string, FriendlyError> = {
   NOT_CONFIGURED: { code: "NOT_CONFIGURED", message_id: "Konfigurasi pembayaran belum lengkap. Hubungi admin." },
   VALIDATION: { code: "VALIDATION", message_id: "Data transaksi tidak valid. Periksa kembali nominal dan metode pembayaran." },
   AUTH_INVALID: { code: "AUTH_INVALID", message_id: "Kunci pembayaran tidak valid." },
-  CHANNEL_NOT_ACTIVATED: { code: "CHANNEL_NOT_ACTIVATED", message_id: "Metode pembayaran ini sedang tidak tersedia, silakan pilih metode lain." },
+  CHANNEL_NOT_ACTIVATED: { code: "CHANNEL_NOT_ACTIVATED", message_id: "Pembayaran melalui metode ini belum diaktifkan pada akun pembayaran kami. Silakan pilih metode lain atau hubungi admin." },
   NOT_FOUND: { code: "NOT_FOUND", message_id: "Transaksi tidak ditemukan di penyedia pembayaran." },
   DUPLICATE_ORDER: { code: "DUPLICATE_ORDER", message_id: "Transaksi duplikat, coba lagi." },
   TRANSACTION_EXPIRED: { code: "TRANSACTION_EXPIRED", message_id: "Transaksi sudah kedaluwarsa." },
@@ -196,7 +199,7 @@ function friendlyError(key: string): FriendlyError {
 function buildError(
   key: string,
   debug: string,
-  detail: { httpStatus?: number | null; statusCode?: number | null } = {}
+  detail: { httpStatus?: number | null; statusCode?: number | null; responseBody?: string | null } = {}
 ): MidtransError {
   const friendly = friendlyError(key);
   return {
@@ -206,6 +209,7 @@ function buildError(
     message_debug: debug,
     httpStatus: detail.httpStatus ?? null,
     statusCode: detail.statusCode ?? null,
+    responseBody: detail.responseBody ?? null,
   };
 }
 
@@ -260,6 +264,42 @@ async function parseResponse(res: Response): Promise<ParsedResponse> {
   return { httpStatus: res.status, json, bodyText: text };
 }
 
+function redactSensitiveText(value: string) {
+  let text = String(value);
+  for (const envName of ["MIDTRANS_SERVER_KEY", "MIDTRANS_CLIENT_KEY"]) {
+    const secret = String(process.env[envName] || "").trim();
+    if (secret.length >= 8) text = text.split(secret).join("[REDACTED]");
+  }
+  return text
+    .replace(/\bBasic\s+[A-Za-z0-9+/=]+/gi, "Basic [REDACTED]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(/\b(?:SB-)?Mid(?:trans)?-(?:server|client)-[A-Za-z0-9-]+/gi, "[REDACTED]")
+    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "[REDACTED]")
+    .replace(/\b(?:\+?62|0)8\d{7,11}\b/g, "[REDACTED]");
+}
+
+function redactResponseValue(value: unknown, depth = 0): unknown {
+  if (depth > 6) return "[TRUNCATED]";
+  if (Array.isArray(value)) return value.map((item) => redactResponseValue(item, depth + 1));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [
+      key,
+      SENSITIVE_RESPONSE_KEY.test(key) ? "[REDACTED]" : redactResponseValue(item, depth + 1),
+    ]));
+  }
+  return typeof value === "string" ? redactSensitiveText(value) : value;
+}
+
+function redactResponseBody(bodyText: string): string | null {
+  const text = String(bodyText || "").slice(0, MAX_RESPONSE_BODY_CHARS);
+  if (!text) return null;
+  try {
+    return JSON.stringify(redactResponseValue(JSON.parse(text))).slice(0, MAX_RESPONSE_BODY_CHARS);
+  } catch {
+    return redactSensitiveText(text);
+  }
+}
+
 // Rangkum detail teknis dari respons Midtrans untuk message_debug.
 // Tidak memuat kredensial dan tidak memuat data pribadi pelanggan.
 function debugSummary(context: string, parsed: ParsedResponse, extra?: string) {
@@ -271,8 +311,8 @@ function debugSummary(context: string, parsed: ParsedResponse, extra?: string) {
     context,
     `http=${parsed.httpStatus}`,
     json?.status_code ? `status_code=${json.status_code}` : null,
-    json?.status_message ? `status_message=${String(json.status_message).slice(0, 200)}` : null,
-    errorMessages ? `error_messages=${errorMessages.slice(0, 200)}` : null,
+    json?.status_message ? `status_message=${redactSensitiveText(String(json.status_message)).slice(0, 200)}` : null,
+    errorMessages ? `error_messages=${redactSensitiveText(errorMessages).slice(0, 200)}` : null,
     extra || null,
   ].filter(Boolean);
   return parts.join(" ");
@@ -357,10 +397,14 @@ export async function createCharge(request: MidtransChargeRequest): Promise<Midt
     return buildError(key, debugSummary(`charge ${request.paymentType}`, parsed), {
       httpStatus: parsed.httpStatus,
       statusCode: numericBodyCode,
+      responseBody: redactResponseBody(parsed.bodyText),
     });
   }
   if (!parsed.json || !String(parsed.json?.transaction_id || "").trim()) {
-    return buildError("INVALID_RESPONSE", debugSummary("charge tanpa transaction_id", parsed));
+    return buildError("INVALID_RESPONSE", debugSummary("charge tanpa transaction_id", parsed), {
+      httpStatus: parsed.httpStatus,
+      responseBody: redactResponseBody(parsed.bodyText),
+    });
   }
   return { success: true, data: parsed.json as MidtransChargeResponse };
 }
@@ -404,10 +448,14 @@ export async function getTransactionStatus(id: string): Promise<MidtransResult<M
     return buildError(key, debugSummary("status", parsed), {
       httpStatus: parsed.httpStatus,
       statusCode: numericBodyCode,
+      responseBody: redactResponseBody(parsed.bodyText),
     });
   }
   if (!parsed.json) {
-    return buildError("INVALID_RESPONSE", debugSummary("status bukan JSON valid", parsed));
+    return buildError("INVALID_RESPONSE", debugSummary("status bukan JSON valid", parsed), {
+      httpStatus: parsed.httpStatus,
+      responseBody: redactResponseBody(parsed.bodyText),
+    });
   }
   return { success: true, data: parsed.json as MidtransStatusResponse };
 }
@@ -485,9 +533,23 @@ export class GatewayError extends Error {
   httpStatus: number | null;
   statusCode: number | null;
   statusMessage: string | null;
+  responseBody: string | null;
+  environment: "sandbox" | "production" | null;
+  endpoint: string | null;
+  paymentType: string | null;
+  bank: string | null;
   constructor(
     kind: GatewayError["kind"],
-    detail: { httpStatus?: number | null; statusCode?: number | string | null; statusMessage?: string | null } = {}
+    detail: {
+      httpStatus?: number | null;
+      statusCode?: number | string | null;
+      statusMessage?: string | null;
+      responseBody?: string | null;
+      environment?: "sandbox" | "production" | null;
+      endpoint?: string | null;
+      paymentType?: string | null;
+      bank?: string | null;
+    } = {}
   ) {
     super(kind === "TIMEOUT" ? "GATEWAY_TIMEOUT" : kind === "UNREACHABLE" ? "GATEWAY_UNREACHABLE" : `GATEWAY_HTTP_${detail.httpStatus ?? "?"}`);
     this.name = "GatewayError";
@@ -496,16 +558,31 @@ export class GatewayError extends Error {
     const code = Number(detail.statusCode);
     this.statusCode = Number.isFinite(code) ? code : null;
     this.statusMessage = detail.statusMessage ? String(detail.statusMessage) : null;
+    this.responseBody = detail.responseBody ?? null;
+    this.environment = detail.environment ?? null;
+    this.endpoint = detail.endpoint ?? null;
+    this.paymentType = detail.paymentType ?? null;
+    this.bank = detail.bank ?? null;
   }
 }
 
-function bridgeError(error: MidtransError): GatewayError {
-  if (error.code === "TIMEOUT") return new GatewayError("TIMEOUT");
-  if (error.code === "UNREACHABLE") return new GatewayError("UNREACHABLE");
+function bridgeError(
+  error: MidtransError,
+  context: {
+    environment?: "sandbox" | "production";
+    endpoint?: string;
+    paymentType?: string;
+    bank?: string;
+  } = {}
+): GatewayError {
+  if (error.code === "TIMEOUT") return new GatewayError("TIMEOUT", context);
+  if (error.code === "UNREACHABLE") return new GatewayError("UNREACHABLE", context);
   return new GatewayError("HTTP", {
     httpStatus: error.httpStatus,
     statusCode: error.statusCode,
     statusMessage: error.message_debug,
+    responseBody: error.responseBody,
+    ...context,
   });
 }
 
@@ -645,7 +722,14 @@ export async function createGatewayTransaction(
     expiryMinutes: options.expiryMinutes,
     itemDetails: options.itemDetails,
   });
-  if (!result.success) throw bridgeError(result);
+  if (!result.success) {
+    throw bridgeError(result, {
+      environment: cfg.isProduction ? "production" : "sandbox",
+      endpoint: `${cfg.baseUrl}/v2/charge`,
+      paymentType: charge.paymentType,
+      bank: charge.bank,
+    });
+  }
 
   const data = result.data;
   const txnId = String(data?.transaction_id || "").trim();
@@ -683,8 +767,14 @@ export async function createGatewayTransaction(
 // transaction_id; kita selalu menyimpan transaction_id di gateway_txn_id /
 // provider_txn_id (wajib untuk BI SNAP & DANA).
 export async function getGatewayTransactionDetail(txnId: string): Promise<GatewayTransactionStatus> {
+  const cfg = readConfig();
   const result = await getTransactionStatus(txnId);
-  if (!result.success) throw bridgeError(result);
+  if (!result.success) {
+    throw bridgeError(result, {
+      environment: cfg.isProduction ? "production" : "sandbox",
+      endpoint: `${cfg.baseUrl}/v2/${encodeURIComponent(txnId)}/status`,
+    });
+  }
   const data = result.data;
   const status = mapMidtransStatus(data?.transaction_status, data?.fraud_status, data?.status_code);
   const completedAt =

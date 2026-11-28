@@ -39,7 +39,7 @@ test('v86 pesan error topup tidak membocorkan istilah teknis ke pelanggan', () =
   const route = read('src/app/api/topup/route.ts');
   // Kata "idempotency key" tidak boleh lagi tampil di pesan untuk pelanggan.
   assert.doesNotMatch(route, /idempotency key tidak valid/);
-  assert.match(route, /Metode pembayaran ini sedang tidak tersedia, silakan pilih metode lain\./);
+  assert.match(route, /Metode pembayaran tidak dikenali\. Muat ulang halaman lalu pilih metode yang tersedia\./);
   assert.match(route, /METHOD_UNAVAILABLE/);
   // Kegagalan metode dibedakan dari kegagalan nominal.
   assert.match(route, /i\.path\[0\] === "method"/);
@@ -47,7 +47,8 @@ test('v86 pesan error topup tidak membocorkan istilah teknis ke pelanggan', () =
   // Detail teknis tetap dicatat di log server untuk debugging.
   assert.match(route, /console\.error\("\[topup\] input tidak valid"/);
   // Status 402 dari Midtrans juga memakai pesan ramah yang sama.
-  assert.match(route, /midtransCode === 402.*sedang tidak tersedia/);
+  assert.match(route, /midtransCode === 402/);
+  assert.ok(route.includes('Pembayaran melalui ${methodLabel} belum diaktifkan'));
 });
 
 test('v86 migrasi pembersih hanya mengubah data, bukan skema', () => {
