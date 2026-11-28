@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { createGatewayTransaction, extractGatewayPaymentNumber, isGatewayConfigured } from "@/lib/midtrans";
+import { cancelSnapTransaction, createGatewayTransaction, extractGatewayPaymentNumber, getSnapTokenFromRedirectUrl, isGatewayConfigured, GatewayError } from "@/lib/midtrans";
 import { renderQrImage } from "@/lib/qr-image";
 
 const bodySchema = z.object({
@@ -101,39 +101,63 @@ export async function POST(request: Request) {
     }
   }
 
-  const { data: existingOrder } = await admin.from("orders").select("qris_payload, qris_expired_at, status, total_amount").eq("id", order_id).single();
+  const { data: existingOrder } = await admin.from("orders").select("qris_payload, qris_expired_at, gateway_snap_redirect_url, status, total_amount").eq("id", order_id).single();
   const payableAmount = Number(existingOrder?.total_amount ?? total_amount);
+
+  if (existingOrder?.gateway_snap_redirect_url && existingOrder.status === "PENDING") {
+    return NextResponse.json({ order_id, order_number, amount: payableAmount, payment_method: "QRIS", gateway_method: "qris", payment_number: null, redirect_url: existingOrder.gateway_snap_redirect_url, qris_image: null, expired_at: existingOrder.qris_expired_at }, { status: 201 });
+  }
 
   if (existingOrder?.qris_payload && existingOrder.status === "PENDING") {
     const qrImage = await renderQrImage(existingOrder.qris_payload, 320);
-    return NextResponse.json({ order_id, order_number, amount: payableAmount, qris_image: qrImage, expired_at: existingOrder.qris_expired_at }, { status: 201 });
+    return NextResponse.json({ order_id, order_number, amount: payableAmount, payment_method: "QRIS", gateway_method: "qris", payment_number: existingOrder.qris_payload, redirect_url: null, qris_image: qrImage, expired_at: existingOrder.qris_expired_at }, { status: 201 });
   }
 
+  let snapRedirectUrl: string | null = null;
   try {
     const payment = await createGatewayTransaction(order_number, payableAmount, "qris");
     const paymentNumber = extractGatewayPaymentNumber(payment);
-    if (!payment.txn_id || !paymentNumber) throw new Error("GATEWAY_INVALID_RESPONSE");
-    const { error: saveError } = await admin.from("orders").update({
+    snapRedirectUrl = payment.redirect_url || null;
+    if (!snapRedirectUrl) throw new Error("GATEWAY_INVALID_RESPONSE");
+    const updatePayload: Record<string, unknown> = {
       gateway_reference: order_number,
-      gateway_txn_id: payment.txn_id,
       gateway_method: "qris",
-      qris_payload: paymentNumber,
-      payment_number: paymentNumber,
+      qris_payload: paymentNumber || null,
+      payment_number: paymentNumber || null,
       qris_expired_at: payment.expired_at,
+      gateway_snap_redirect_url: snapRedirectUrl,
       gateway_fee: payment.fee ?? 0,
       gateway_total_payment: payment.total_payment ?? payableAmount,
       updated_at: new Date().toISOString(),
-    }).eq("id", order_id).eq("status", "PENDING");
+    };
+    if (payment.txn_id) updatePayload.gateway_txn_id = payment.txn_id;
+    const { error: saveError } = await admin.from("orders").update(updatePayload).eq("id", order_id).eq("status", "PENDING");
     if (saveError) throw saveError;
-    const qrImage = await renderQrImage(paymentNumber, 320);
-    return NextResponse.json({ order_id, order_number, amount: payment.total_payment ?? payableAmount, expired_at: payment.expired_at, qris_image: qrImage }, { status: 201 });
+    return NextResponse.json({ order_id, order_number, amount: payment.total_payment ?? payableAmount, payment_method: "QRIS", gateway_method: "qris", payment_number: paymentNumber || null, redirect_url: snapRedirectUrl, expired_at: payment.expired_at, qris_image: paymentNumber ? await renderQrImage(paymentNumber, 320) : null }, { status: 201 });
   } catch (gatewayError: any) {
-    // Order sudah terlanjur dibuat; tandai gagal supaya tidak menggantung sebagai PENDING kosong.
-    await admin.from("orders").update({ status: "FAILED", updated_at: new Date().toISOString() }).eq("id", order_id);
-    const msg = String(gatewayError?.message || "");
-    if (process.env.NODE_ENV !== "production") {
-      return NextResponse.json({ message: `Gagal membuat QRIS: ${msg}` }, { status: 502 });
+    if (snapRedirectUrl) {
+      const token = getSnapTokenFromRedirectUrl(snapRedirectUrl);
+      const cancellation = token ? await cancelSnapTransaction(token) : null;
+      if (cancellation?.success) {
+        await admin.from("orders").update({ status: "FAILED", updated_at: new Date().toISOString() }).eq("id", order_id).eq("status", "PENDING");
+      } else {
+        console.error("[checkout/qris] pembatalan Snap gagal", JSON.stringify({ order_id, code: cancellation && !cancellation.success ? cancellation.code : "SNAP_TOKEN_MISSING" }));
+      }
+    } else {
+      await admin.from("orders").update({ status: "FAILED", updated_at: new Date().toISOString() }).eq("id", order_id).eq("status", "PENDING");
     }
-    return NextResponse.json({ message: "Gagal membuat kode QRIS. Silakan coba lagi." }, { status: 502 });
+    const gateway = gatewayError instanceof GatewayError ? gatewayError : null;
+    console.error("[checkout/qris] gagal membuat pembayaran", JSON.stringify({
+      order_id,
+      payment_channel: gateway?.paymentChannel ?? null,
+      environment: gateway?.environment ?? null,
+      endpoint: gateway?.endpoint ?? null,
+      http_status: gateway?.httpStatus ?? null,
+      status_code: gateway?.statusCode ?? null,
+      status_message: gateway?.statusMessage ?? null,
+      response_body: gateway?.responseBody ?? null,
+      error: gateway ? null : String(gatewayError?.message || gatewayError),
+    }));
+    return NextResponse.json({ message: gateway?.customerMessage || "Gagal membuat kode QRIS. Silakan coba lagi." }, { status: 502 });
   }
 }

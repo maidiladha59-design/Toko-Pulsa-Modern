@@ -3,6 +3,7 @@ import { z } from "zod";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { calculateTopupFee, toChannelFeeInput } from "@/lib/topup-fee";
+import { isGatewayMethod } from "@/lib/payment-methods";
 
 const querySchema = z.object({
   channel_code: z.string().trim().min(1).max(50),
@@ -10,10 +11,12 @@ const querySchema = z.object({
 });
 
 async function computeChannelPreview(channelCode: string, amount: number) {
+  if (!isGatewayMethod(channelCode)) return { status: 400 as const, body: { ok: false, code: "METHOD_UNAVAILABLE", message: "Metode pembayaran tidak tersedia." } };
   const admin = createAdminClient();
   const { data: row, error } = await admin.from("payment_channel_fees").select("*").eq("channel_code", channelCode).maybeSingle();
   if (error) return { status: 500 as const, body: { ok: false, code: "CHANNEL_CONFIG_UNAVAILABLE", message: "Gagal membaca konfigurasi biaya channel." } };
   if (!row) return { status: 400 as const, body: { ok: false, code: "CHANNEL_CONFIG_UNAVAILABLE", message: "Konfigurasi biaya untuk channel ini belum tersedia." } };
+  if (!row.is_active) return { status: 400 as const, body: { ok: false, code: "METHOD_UNAVAILABLE", message: "Metode ini sedang tidak tersedia. Silakan pilih metode lain." } };
 
   const result = calculateTopupFee(toChannelFeeInput(row), amount);
   if (!result.ok) return { status: 400 as const, body: { ok: false, code: result.code, message: result.error } };

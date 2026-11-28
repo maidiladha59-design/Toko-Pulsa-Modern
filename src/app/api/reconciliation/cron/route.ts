@@ -15,55 +15,112 @@ export async function GET(request: Request) {
   const admin = createAdminClient();
   const checked: Array<{ type: string; id: string; state?: string }> = [];
   const errors: Array<{ type: string; id: string; message: string }> = [];
+  const activeStatuses = ['PENDING', 'VERIFYING'];
 
-  // Check recent Midtrans topups even when the internal status is stale. This catches
-  // a successful payment whose webhook was delayed or missed.
-  const { data: topups } = await admin.from('topups').select('id,status,amount,payment_amount,provider,provider_order_id,provider_txn_id,payment_method,expires_at,created_at').eq('provider',GATEWAY_PROVIDER).not('provider_order_id','is',null).order('created_at',{ascending:false}).limit(150);
-  for (const t of topups || []) {
+  const { data: topups } = await admin.from('topups')
+    .select('id,status,amount,payment_amount,provider,provider_order_id,provider_txn_id,payment_method,expires_at,created_at')
+    .eq('provider', GATEWAY_PROVIDER)
+    .not('provider_order_id', 'is', null)
+    .order('created_at', { ascending: false })
+    .limit(150);
+
+  for (const topup of topups || []) {
     try {
-      if (["PENDING","VERIFYING"].includes(t.status) && t.expires_at && new Date(t.expires_at).getTime() <= Date.now()) {
-        await admin.from("topups").update({ status: "EXPIRED", updated_at: new Date().toISOString() }).eq("id", t.id).in("status", ["PENDING","VERIFYING"]);
+      const lookupId = topup.provider_txn_id || topup.provider_order_id;
+      const provider = isGatewayConfigured() && activeStatuses.includes(topup.status) && lookupId
+        ? await getGatewayTransactionDetail(lookupId)
+        : null;
+      let internalStatus = topup.status;
+
+      if (provider?.txn_id && provider.txn_id !== topup.provider_txn_id) {
+        await admin.from('topups').update({ provider_txn_id: provider.txn_id, updated_at: new Date().toISOString() })
+          .eq('id', topup.id).in('status', activeStatuses);
       }
-      // Status dicek lewat transaction_id Midtrans (provider_txn_id), bukan order_id. Top Up tanpa txn_id (gagal saat create) dilewati.
-      const provider = isGatewayConfigured() && t.provider_txn_id ? await getGatewayTransactionDetail(t.provider_txn_id) : null;
-      const { data: internal } = await admin.rpc('reconcile_internal_financial_record',{p_source_type:'TOPUP',p_source_id:t.id});
+
+      if (activeStatuses.includes(topup.status) && topup.expires_at && new Date(topup.expires_at).getTime() <= Date.now() &&
+          (!provider || provider.status === 'pending')) {
+        await admin.from('topups').update({ status: 'EXPIRED', updated_at: new Date().toISOString() })
+          .eq('id', topup.id).in('status', activeStatuses);
+        internalStatus = 'EXPIRED';
+      }
+
+      const { data: internal } = await admin.rpc('reconcile_internal_financial_record', { p_source_type: 'TOPUP', p_source_id: topup.id });
       if (provider) {
         let state = internal?.state || 'REVIEW';
         let discrepancy = internal?.discrepancy || null;
-        const internalAmount = Number(t.payment_amount || t.amount);
+        const internalAmount = Number(topup.payment_amount || topup.amount);
         const providerAmount = Number(provider.amount);
-        if (providerAmount !== internalAmount) { state='MISMATCH'; discrepancy='Nominal Midtrans berbeda dengan nominal internal.'; }
-        else if (provider.status === 'completed' && t.status !== 'APPROVED') { state='MISMATCH'; discrepancy='Midtrans completed tetapi Top Up belum APPROVED; webhook mungkin terlewat.'; }
-        await admin.from('payment_reconciliation').upsert({source_type:'TOPUP',source_id:t.id,provider:GATEWAY_PROVIDER,internal_status:t.status,provider_status:provider.status,internal_amount:internalAmount,provider_amount:providerAmount,wallet_amount:internal?.wallet_amount ?? null,state,discrepancy,checked_at:new Date().toISOString(),metadata:{runner:'v50-cron',payment_method:t.payment_method}}, {onConflict:'source_type,source_id'});
-        checked.push({type:'TOPUP',id:t.id,state});
-      } else { checked.push({type:'TOPUP',id:t.id,state:internal?.state}); }
-    } catch (e:any) { errors.push({type:'TOPUP',id:t.id,message:String(e?.message || e)}); }
+        if (provider.order_id !== topup.provider_order_id || providerAmount !== internalAmount) {
+          state = 'MISMATCH';
+          discrepancy = 'Order ID atau nominal Midtrans berbeda dengan data internal.';
+        } else if (provider.status === 'completed' && topup.status !== 'APPROVED') {
+          state = 'MISMATCH';
+          discrepancy = 'Midtrans completed tetapi Top Up belum APPROVED; webhook mungkin terlewat.';
+        }
+        await admin.from('payment_reconciliation').upsert({
+          source_type: 'TOPUP', source_id: topup.id, provider: GATEWAY_PROVIDER,
+          internal_status: internalStatus, provider_status: provider.status,
+          internal_amount: internalAmount, provider_amount: providerAmount,
+          wallet_amount: internal?.wallet_amount ?? null, state, discrepancy,
+          checked_at: new Date().toISOString(), metadata: { runner: 'v112-cron', payment_method: topup.payment_method },
+        }, { onConflict: 'source_type,source_id' });
+        checked.push({ type: 'TOPUP', id: topup.id, state });
+      } else {
+        checked.push({ type: 'TOPUP', id: topup.id, state: internal?.state });
+      }
+    } catch (error: any) {
+      errors.push({ type: 'TOPUP', id: topup.id, message: String(error?.message || error) });
+    }
   }
 
-  // Internal checks for orders and PPOB are provider-independent and therefore safe
-  // to run on every schedule tick.
-  const { data: orders } = await admin.from('orders').select('id,order_number,status,total_amount,payment_method,gateway_method,gateway_txn_id').order('created_at',{ascending:false}).limit(150);
-  for (const o of orders || []) {
+  const { data: orders } = await admin.from('orders')
+    .select('id,order_number,status,total_amount,payment_method,gateway_method,gateway_reference,gateway_txn_id,created_at')
+    .order('created_at', { ascending: false })
+    .limit(150);
+
+  for (const order of orders || []) {
     try {
-      const {data}=await admin.rpc('reconcile_internal_financial_record',{p_source_type:'ORDER',p_source_id:o.id});
-      let state = data?.state;
-      // Order QRIS/VA yang masih menggantung: cross-check ke Midtrans memakai gateway_txn_id.
-      if (isGatewayConfigured() && o.gateway_txn_id && ['QRIS','BANK_VA'].includes(o.payment_method) && ['PENDING','PROCESSING'].includes(o.status)) {
-        const provider = await getGatewayTransactionDetail(o.gateway_txn_id);
-        let discrepancy = data?.discrepancy || null;
-        state = data?.state || 'REVIEW';
-        if (Number(provider.amount) !== Number(o.total_amount)) { state='MISMATCH'; discrepancy='Nominal Midtrans berbeda dengan nominal order.'; }
-        else if (provider.status === 'completed' && o.status === 'PENDING') { state='MISMATCH'; discrepancy='Midtrans completed tetapi order masih PENDING; webhook mungkin terlewat.'; }
-        await admin.from('payment_reconciliation').upsert({source_type:'ORDER',source_id:o.id,provider:GATEWAY_PROVIDER,internal_status:o.status,provider_status:provider.status,internal_amount:Number(o.total_amount),provider_amount:Number(provider.amount),wallet_amount:data?.wallet_amount ?? null,state,discrepancy,checked_at:new Date().toISOString(),metadata:{runner:'v73-cron',order_number:o.order_number,gateway_method:o.gateway_method}}, {onConflict:'source_type,source_id'});
+      const { data: internal } = await admin.rpc('reconcile_internal_financial_record', { p_source_type: 'ORDER', p_source_id: order.id });
+      let state = internal?.state;
+      const lookupId = order.gateway_txn_id || order.gateway_reference || order.order_number;
+      if (isGatewayConfigured() && lookupId && ['QRIS', 'BANK_VA'].includes(order.payment_method) && ['PENDING', 'PROCESSING'].includes(order.status)) {
+        const provider = await getGatewayTransactionDetail(lookupId);
+        if (provider.txn_id && provider.txn_id !== order.gateway_txn_id) {
+          await admin.from('orders').update({ gateway_txn_id: provider.txn_id, updated_at: new Date().toISOString() })
+            .eq('id', order.id).eq('status', 'PENDING');
+        }
+        let discrepancy = internal?.discrepancy || null;
+        state = internal?.state || 'REVIEW';
+        if (provider.order_id !== (order.gateway_reference || order.order_number) || Number(provider.amount) !== Number(order.total_amount)) {
+          state = 'MISMATCH';
+          discrepancy = 'Order ID atau nominal Midtrans berbeda dengan nominal order.';
+        } else if (provider.status === 'completed' && order.status === 'PENDING') {
+          state = 'MISMATCH';
+          discrepancy = 'Midtrans completed tetapi order masih PENDING; webhook mungkin terlewat.';
+        }
+        await admin.from('payment_reconciliation').upsert({
+          source_type: 'ORDER', source_id: order.id, provider: GATEWAY_PROVIDER,
+          internal_status: order.status, provider_status: provider.status,
+          internal_amount: Number(order.total_amount), provider_amount: Number(provider.amount),
+          wallet_amount: internal?.wallet_amount ?? null, state, discrepancy,
+          checked_at: new Date().toISOString(), metadata: { runner: 'v112-cron', order_number: order.order_number, gateway_method: order.gateway_method },
+        }, { onConflict: 'source_type,source_id' });
       }
-      checked.push({type:'ORDER',id:o.id,state});
+      checked.push({ type: 'ORDER', id: order.id, state });
+    } catch (error: any) {
+      errors.push({ type: 'ORDER', id: order.id, message: String(error?.message || error) });
     }
-    catch(e:any){ errors.push({type:'ORDER',id:o.id,message:String(e?.message||e)}); }
   }
-  const { data: ppob } = await admin.from('ppob_transactions').select('id').order('created_at',{ascending:false}).limit(200);
-  for (const p of ppob || []) {
-    try { const {data}=await admin.rpc('reconcile_internal_financial_record',{p_source_type:'PPOB',p_source_id:p.id}); checked.push({type:'PPOB',id:p.id,state:data?.state}); }
-    catch(e:any){ errors.push({type:'PPOB',id:p.id,message:String(e?.message||e)}); }
+
+  const { data: ppob } = await admin.from('ppob_transactions').select('id').order('created_at', { ascending: false }).limit(200);
+  for (const transaction of ppob || []) {
+    try {
+      const { data } = await admin.rpc('reconcile_internal_financial_record', { p_source_type: 'PPOB', p_source_id: transaction.id });
+      checked.push({ type: 'PPOB', id: transaction.id, state: data?.state });
+    } catch (error: any) {
+      errors.push({ type: 'PPOB', id: transaction.id, message: String(error?.message || error) });
+    }
   }
-  return NextResponse.json({ok:true,checked_count:checked.length,error_count:errors.length,errors,at:new Date().toISOString()});
+
+  return NextResponse.json({ ok: true, checked_count: checked.length, error_count: errors.length, errors, at: new Date().toISOString() });
 }

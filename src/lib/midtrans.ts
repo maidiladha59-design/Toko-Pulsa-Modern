@@ -1,36 +1,21 @@
-// Integrasi Midtrans Core API (v2) — dibangun ulang dari dokumentasi resmi.
-// Referensi: https://docs.midtrans.com (Core API, Code 2xx/4xx, Webhook, Idempotency).
+// Integrasi Midtrans Snap dan Core Status API — dibangun ulang dari dokumentasi resmi.
+// Referensi: https://docs.midtrans.com (Snap, Code 2xx/4xx, Webhook, Idempotency).
 //
-// Fakta API yang dipatuhi modul ini (diverifikasi dari dokumentasi resmi):
-// 1. Endpoint: POST {baseUrl}/v2/charge dan GET {baseUrl}/v2/{order_id|transaction_id}/status.
-//    baseUrl produksi https://api.midtrans.com, sandbox https://api.sandbox.midtrans.com.
-//    Autentikasi Basic Auth: username = Server Key, password kosong.
-// 2. Struktur charge per metode:
-//    - QRIS:             payment_type "qris" + qris { acquirer } (objek opsional).
-//    - BCA/BNI/BRI/CIMB: payment_type "bank_transfer" + bank_transfer { bank }.
-//    - Permata:          payment_type "permata" TANPA objek bank_transfer; respons memuat
-//                        permata_va_number (bukan va_numbers).
-//    - Mandiri Bill:     payment_type "echannel" + echannel { bill_info1, bill_info2 };
-//                        respons memuat bill_key + biller_code.
-// 3. Midtrans memakai status_code DI DALAM BODY yang bisa berbeda dengan HTTP status:
-//    200 sukses, 201 pending (transaksi dibuat, menunggu pembayaran), 202 denied,
-//    400 validasi, 401 kredensial salah, 402 channel tidak aktif di akun merchant,
-//    404 transaksi tidak ditemukan, 406 order_id sudah pernah dipakai, 407 transaksi
-//    kedaluwarsa, 410 akun pembayar diblokir, 429 rate limit.
-// 4. Signature notifikasi: SHA512(order_id + status_code + gross_amount + ServerKey).
-// 5. Header Idempotency-Key (opsional, maks 46 karakter) membuat retry POST aman;
-//    tidak didukung untuk Permata VA.
-// 6. Core API GoPay sengaja TIDAK diintegrasikan (hanya deeplink aplikasi Gojek).
-// 7. Kredensial HANYA dari environment variable — tidak ada nilai yang di-hardcode
-//    dan tidak ada default untuk Server Key. Log tidak pernah memuat kredensial.
+// Transaksi baru dibuat melalui Snap dengan enabled_payments satu kanal resmi.
+// Status dan notifikasi tetap diverifikasi melalui Core Status API dan signature resmi.
 
 import crypto from "node:crypto";
-import QRCode from "qrcode";
+import {
+  GATEWAY_METHODS,
+  getActivePaymentMethod,
+  isGatewayMethod,
+  type GatewayMethod,
+} from "./payment-methods";
+
+export { GATEWAY_METHODS, isGatewayMethod };
+export type { GatewayMethod };
 
 const REQUEST_TIMEOUT_MS = 15000;
-const QR_RENDER_WIDTH = 360;
-// Batas aman supaya kolom payment_number/qris_payload (text) tidak membengkak.
-const MAX_QR_IMAGE_BYTES = 200 * 1024;
 const DEFAULT_EXPIRY_MINUTES = 60;
 // Default kedaluwarsa Virtual Account Midtrans adalah 24 jam.
 const DEFAULT_VA_EXPIRY_MINUTES = 1440;
@@ -38,14 +23,6 @@ const MAX_RESPONSE_BODY_CHARS = 4000;
 const SENSITIVE_RESPONSE_KEY = /authorization|credential|server.?key|client.?key|api.?key|token|signature|secret|password|customer|email|phone|msisdn|card|account|va.?number|payment.?number|qr.?string|bill.?key|biller|url/i;
 
 export const GATEWAY_PROVIDER = "midtrans";
-
-export const GATEWAY_METHODS = ["qris", "bca_va", "bni_va", "bri_va", "permata_va"] as const;
-
-export type GatewayMethod = (typeof GATEWAY_METHODS)[number];
-
-export function isGatewayMethod(value: unknown): value is GatewayMethod {
-  return (GATEWAY_METHODS as readonly string[]).includes(String(value ?? ""));
-}
 
 // =========================================================
 // Konfigurasi (env only)
@@ -56,7 +33,29 @@ type MidtransConfig = {
   clientKey: string;
   isProduction: boolean;
   baseUrl: string;
+  snapBaseUrl: string;
 };
+
+function keyEnvironment(key: string): "sandbox" | "production" | null {
+  if (/^SB-Mid-(server|client)-/i.test(key)) return "sandbox";
+  if (/^Mid-(server|client)-/i.test(key)) return "production";
+  return null;
+}
+
+function warnEnvironmentMismatch(cfg: MidtransConfig) {
+  const selected = cfg.isProduction ? "production" : "sandbox";
+  const serverEnvironment = keyEnvironment(cfg.serverKey);
+  const clientEnvironment = keyEnvironment(cfg.clientKey);
+  if (serverEnvironment && serverEnvironment !== selected) {
+    console.warn(`[midtrans] Server Key dikenali sebagai ${serverEnvironment}, tetapi URL memakai ${selected}.`);
+  }
+  if (clientEnvironment && clientEnvironment !== selected) {
+    console.warn(`[midtrans] Client Key dikenali sebagai ${clientEnvironment}, tetapi URL memakai ${selected}.`);
+  }
+  if (serverEnvironment && clientEnvironment && serverEnvironment !== clientEnvironment) {
+    console.warn("[midtrans] Server Key dan Client Key berasal dari environment yang berbeda.");
+  }
+}
 
 function readConfig(): MidtransConfig {
   const serverKey = String(process.env.MIDTRANS_SERVER_KEY || "").trim();
@@ -64,12 +63,15 @@ function readConfig(): MidtransConfig {
   const isProduction = ["true", "1", "yes"].includes(
     String(process.env.MIDTRANS_IS_PRODUCTION || "").trim().toLowerCase()
   );
-  return {
+  const cfg = {
     serverKey,
     clientKey,
     isProduction,
     baseUrl: isProduction ? "https://api.midtrans.com" : "https://api.sandbox.midtrans.com",
+    snapBaseUrl: isProduction ? "https://app.midtrans.com" : "https://app.sandbox.midtrans.com",
   };
+  warnEnvironmentMismatch(cfg);
+  return cfg;
 }
 
 export function isGatewayConfigured() {
@@ -80,48 +82,19 @@ export function isGatewayConfigured() {
 // Tipe inti (API baru)
 // =========================================================
 
-export type MidtransPaymentType = "qris" | "bank_transfer" | "permata" | "echannel";
-
 export type MidtransItemDetail = { id: string; name: string; price: number; quantity?: number };
 
-export type MidtransChargeRequest = {
+export type MidtransSnapRequest = {
   orderId: string;
   grossAmount: number;
-  paymentType: MidtransPaymentType;
-  // Wajib untuk bank_transfer: nama bank perolehan (acquiring bank).
-  bank?: "bca" | "bni" | "bri" | "cimb";
-  // QRIS: acquirer (mis. "gopay"). Kosong = acquirer default merchant.
-  acquirer?: string;
-  // echannel (Mandiri Bill): label maks 10 karakter, nilai maks 30 karakter.
-  billInfo1?: string;
-  billInfo2?: string;
+  method: GatewayMethod;
   expiryMinutes?: number;
   itemDetails?: MidtransItemDetail[];
-  // Header Idempotency-Key Midtrans (maks 46 karakter; tidak berlaku untuk Permata).
-  idempotencyKey?: string;
 };
 
-export type MidtransChargeResponse = {
-  status_code?: string;
-  status_message?: string;
-  transaction_id?: string;
-  order_id?: string;
-  merchant_id?: string;
-  gross_amount?: string;
-  currency?: string;
-  payment_type?: string;
-  transaction_time?: string;
-  transaction_status?: string;
-  fraud_status?: string;
-  expiry_time?: string;
-  // Beberapa respons Midtrans memakai nama field expired_time.
-  expired_time?: string;
-  va_numbers?: Array<{ bank?: string; va_number?: string }>;
-  permata_va_number?: string;
-  bill_key?: string;
-  biller_code?: string;
-  qr_string?: string;
-  actions?: Array<{ name?: string; method?: string; url?: string }>;
+export type MidtransSnapResponse = {
+  token?: string;
+  redirect_url?: string;
 };
 
 export type MidtransStatusResponse = {
@@ -168,7 +141,7 @@ const FRIENDLY: Record<string, FriendlyError> = {
   NOT_CONFIGURED: { code: "NOT_CONFIGURED", message_id: "Konfigurasi pembayaran belum lengkap. Hubungi admin." },
   VALIDATION: { code: "VALIDATION", message_id: "Data transaksi tidak valid. Periksa kembali nominal dan metode pembayaran." },
   AUTH_INVALID: { code: "AUTH_INVALID", message_id: "Kunci pembayaran tidak valid." },
-  CHANNEL_NOT_ACTIVATED: { code: "CHANNEL_NOT_ACTIVATED", message_id: "Pembayaran melalui metode ini belum diaktifkan pada akun pembayaran kami. Silakan pilih metode lain atau hubungi admin." },
+  CHANNEL_NOT_ACTIVATED: { code: "CHANNEL_NOT_ACTIVATED", message_id: "Metode ini sedang tidak tersedia. Silakan pilih metode lain." },
   NOT_FOUND: { code: "NOT_FOUND", message_id: "Transaksi tidak ditemukan di penyedia pembayaran." },
   DUPLICATE_ORDER: { code: "DUPLICATE_ORDER", message_id: "Transaksi duplikat, coba lagi." },
   TRANSACTION_EXPIRED: { code: "TRANSACTION_EXPIRED", message_id: "Transaksi sudah kedaluwarsa." },
@@ -319,39 +292,34 @@ function debugSummary(context: string, parsed: ParsedResponse, extra?: string) {
 }
 
 // =========================================================
-// createCharge — semua payment_type yang didukung
+// Snap — satu kanal aktif per transaksi
 // =========================================================
 
-export async function createCharge(request: MidtransChargeRequest): Promise<MidtransResult<MidtransChargeResponse>> {
+export function getSnapEnabledPayments(method: GatewayMethod): [string] {
+  const definition = getActivePaymentMethod(method);
+  if (!definition) throw new Error("GATEWAY_METHOD_NOT_SUPPORTED");
+  return [definition.snap_channel];
+}
+
+export async function createSnapTransaction(
+  request: MidtransSnapRequest
+): Promise<MidtransResult<MidtransSnapResponse>> {
   const cfg = readConfig();
   if (!cfg.serverKey) return buildError("NOT_CONFIGURED", "server key belum diset");
 
   const orderId = String(request.orderId || "").trim();
   const grossAmount = Math.round(Number(request.grossAmount));
-  if (!orderId) return buildError("VALIDATION", "order_id kosong");
+  if (!orderId || orderId.length > 50) return buildError("VALIDATION", "order_id Snap tidak valid");
   if (!Number.isFinite(grossAmount) || grossAmount <= 0) return buildError("VALIDATION", "gross_amount tidak valid");
 
-  const expiryMinutes = resolveExpiryMinutes(request.paymentType, request.expiryMinutes);
+  const definition = getActivePaymentMethod(request.method);
+  if (!definition) return buildError("VALIDATION", "metode pembayaran tidak aktif");
+  const expiryMinutes = resolveExpiryMinutes(definition.snap_channel, request.expiryMinutes);
   const body: Record<string, unknown> = {
-    payment_type: request.paymentType,
     transaction_details: { order_id: orderId, gross_amount: grossAmount },
-    custom_expiry: { expiry_duration: expiryMinutes, unit: "minute" },
+    enabled_payments: [definition.snap_channel],
+    expiry: { unit: "minutes", duration: expiryMinutes },
   };
-  if (request.paymentType === "qris") {
-    const acquirer = String(request.acquirer || process.env.MIDTRANS_QRIS_ACQUIRER || "").trim().toLowerCase();
-    // Field qris bersifat opsional; kalau kosong Midtrans memakai acquirer default merchant.
-    if (acquirer) body.qris = { acquirer };
-  } else if (request.paymentType === "bank_transfer") {
-    const bank = String(request.bank || "").trim().toLowerCase();
-    if (!bank) return buildError("VALIDATION", "bank_transfer tanpa nama bank");
-    body.bank_transfer = { bank };
-  } else if (request.paymentType === "echannel") {
-    // Mandiri membatasi bill_info1 maks 10 karakter dan bill_info2 maks 30 karakter.
-    body.echannel = {
-      bill_info1: String(request.billInfo1 || "Payment:").slice(0, 10),
-      bill_info2: String(request.billInfo2 || "Aidil Store").slice(0, 30),
-    };
-  }
 
   if (request.itemDetails?.length) {
     const items = request.itemDetails
@@ -362,58 +330,105 @@ export async function createCharge(request: MidtransChargeRequest): Promise<Midt
         quantity: Math.max(1, Math.round(Number(item.quantity ?? 1))),
       }))
       .filter((item) => item.price > 0 && item.name);
-    // Midtrans menolak charge kalau total item_details tidak sama dengan gross_amount.
     const itemsTotal = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
     if (itemsTotal !== grossAmount) return buildError("VALIDATION", "total item_details tidak sama dengan gross_amount");
     if (items.length) body.item_details = items;
   }
 
-  // Idempotency-Key tidak didukung untuk Permata VA (dokumentasi Midtrans).
-  const idempotencyKey = request.paymentType === "permata"
-    ? undefined
-    : normalizeIdempotencyKey(request.idempotencyKey);
-
   let parsed: ParsedResponse;
   try {
-    const res = await rawRequest(`${cfg.baseUrl}/v2/charge`, cfg, { method: "POST", body, idempotencyKey });
+    const res = await rawRequest(`${cfg.snapBaseUrl}/snap/v1/transactions`, cfg, {
+      method: "POST",
+      body,
+      idempotencyKey: `snap-${crypto.createHash("sha256").update(orderId).digest("hex").slice(0, 38)}`,
+    });
     parsed = await parseResponse(res);
   } catch (error: any) {
     const err = error as MidtransError;
     if (err && err.success === false) return err;
-    return buildError("UNREACHABLE", "charge gagal dijalankan");
+    return buildError("UNREACHABLE", "Snap gagal dijalankan");
   }
 
   const bodyStatusCode = Number(parsed.json?.status_code);
   const numericBodyCode = Number.isFinite(bodyStatusCode) ? bodyStatusCode : null;
-  // status_code di body Midtrans adalah sumber kebenaran: charge bisa balas HTTP 200
-  // tapi status_code 4xx (mis. 402 channel tidak aktif), dan 202 pada charge berarti
-  // transaksi DENIED oleh penyedia/FDS.
-  const chargeFailed =
-    (!parsed.httpStatus || parsed.httpStatus < 200 || parsed.httpStatus >= 300) ||
-    (numericBodyCode !== null && (numericBodyCode === 202 || numericBodyCode >= 400));
+  const errorMessages = Array.isArray(parsed.json?.error_messages) ? parsed.json.error_messages.join(" ") : "";
+  const responseMessage = `${String(parsed.json?.status_message || "")} ${errorMessages}`;
+  const channelInactive = numericBodyCode === 402 || /payment channel[^\n]*not activated|channel[^\n]*not activated/i.test(responseMessage);
+  const snapFailed =
+    !parsed.httpStatus ||
+    parsed.httpStatus < 200 ||
+    parsed.httpStatus >= 300 ||
+    (numericBodyCode !== null && numericBodyCode >= 400) ||
+    Boolean(errorMessages.trim());
 
-  if (chargeFailed) {
-    const key = STATUS_CODE_KEY[numericBodyCode ?? -1] || (numericBodyCode === 202 ? "DENIED" : "REJECTED");
-    return buildError(key, debugSummary(`charge ${request.paymentType}`, parsed), {
+  if (snapFailed) {
+    const key = channelInactive
+      ? "CHANNEL_NOT_ACTIVATED"
+      : STATUS_CODE_KEY[numericBodyCode ?? parsed.httpStatus ?? -1] || "REJECTED";
+    return buildError(key, debugSummary(`Snap ${definition.snap_channel}`, parsed), {
       httpStatus: parsed.httpStatus,
       statusCode: numericBodyCode,
       responseBody: redactResponseBody(parsed.bodyText),
     });
   }
-  if (!parsed.json || !String(parsed.json?.transaction_id || "").trim()) {
-    return buildError("INVALID_RESPONSE", debugSummary("charge tanpa transaction_id", parsed), {
+
+  const token = String(parsed.json?.token || "").trim();
+  const redirectUrl = String(parsed.json?.redirect_url || "").trim();
+  let validRedirect = false;
+  try {
+    const url = new URL(redirectUrl);
+    validRedirect = url.protocol === "https:" && url.hostname === new URL(cfg.snapBaseUrl).hostname;
+  } catch {
+    validRedirect = false;
+  }
+  if (!token || !validRedirect) {
+    return buildError("INVALID_RESPONSE", debugSummary("Snap tanpa token atau redirect_url valid", parsed), {
       httpStatus: parsed.httpStatus,
       responseBody: redactResponseBody(parsed.bodyText),
     });
   }
-  return { success: true, data: parsed.json as MidtransChargeResponse };
+  return { success: true, data: { token, redirect_url: redirectUrl } };
 }
 
-function normalizeIdempotencyKey(value?: string) {
-  const key = String(value || "").trim();
-  // Batas resmi Midtrans: maks 46 karakter — nilai lebih panjang diabaikan Midtrans.
-  if (!key || key.length > 46) return undefined;
-  return key;
+export async function cancelSnapTransaction(
+  snapToken: string
+): Promise<MidtransResult<Record<string, unknown>>> {
+  const cfg = readConfig();
+  if (!cfg.serverKey) return buildError("NOT_CONFIGURED", "server key belum diset");
+  const token = String(snapToken || "").trim();
+  if (!token) return buildError("VALIDATION", "token Snap kosong");
+
+  let parsed: ParsedResponse;
+  try {
+    const res = await rawRequest(`${cfg.snapBaseUrl}/snap/v1/transactions/${encodeURIComponent(token)}/cancel`, cfg, {
+      method: "POST",
+    });
+    parsed = await parseResponse(res);
+  } catch (error: any) {
+    const err = error as MidtransError;
+    if (err && err.success === false) return err;
+    return buildError("UNREACHABLE", "pembatalan Snap gagal dijalankan");
+  }
+
+  const bodyStatusCode = Number(parsed.json?.status_code);
+  const numericBodyCode = Number.isFinite(bodyStatusCode) ? bodyStatusCode : null;
+  if (!parsed.httpStatus || parsed.httpStatus < 200 || parsed.httpStatus >= 300 || (numericBodyCode !== null && numericBodyCode >= 400)) {
+    return buildError(STATUS_CODE_KEY[numericBodyCode ?? parsed.httpStatus ?? -1] || "REJECTED", debugSummary("Snap cancel", parsed), {
+      httpStatus: parsed.httpStatus,
+      statusCode: numericBodyCode,
+      responseBody: redactResponseBody(parsed.bodyText),
+    });
+  }
+  return { success: true, data: parsed.json || {} };
+}
+
+export function getSnapTokenFromRedirectUrl(redirectUrl: string) {
+  try {
+    const url = new URL(String(redirectUrl || ""));
+    return decodeURIComponent(url.pathname.split("/").filter(Boolean).at(-1) || "");
+  } catch {
+    return "";
+  }
 }
 
 // =========================================================
@@ -498,8 +513,7 @@ export function verifySignature(input: {
 }
 
 // =========================================================
-// Lapisan kompatibilitas — dipakai route yang ada sampai route
-// dimigrasikan ke API baru (createCharge/getTransactionStatus).
+// Lapisan kompatibilitas untuk route dan tampilan yang ada.
 // =========================================================
 
 // Bentuk dinormalisasi supaya route & komponen tampilan yang sudah ada tidak
@@ -513,6 +527,8 @@ export type GatewayTransaction = {
   payment_method: GatewayMethod;
   payment_number?: string;
   qr_string?: string;
+  snap_token?: string;
+  redirect_url?: string;
   expired_at: string; // ISO 8601
   status: "pending" | "completed" | "canceled" | string;
   completed_at?: string | null;
@@ -522,6 +538,7 @@ export type GatewayTransactionStatus = {
   txn_id: string;
   order_id?: string;
   amount: number;
+  fraud_status?: string;
   status: "pending" | "completed" | "canceled" | string;
   completed_at?: string | null;
 };
@@ -538,6 +555,8 @@ export class GatewayError extends Error {
   endpoint: string | null;
   paymentType: string | null;
   bank: string | null;
+  paymentChannel: string | null;
+  customerMessage: string | null;
   constructor(
     kind: GatewayError["kind"],
     detail: {
@@ -549,6 +568,8 @@ export class GatewayError extends Error {
       endpoint?: string | null;
       paymentType?: string | null;
       bank?: string | null;
+      paymentChannel?: string | null;
+      customerMessage?: string | null;
     } = {}
   ) {
     super(kind === "TIMEOUT" ? "GATEWAY_TIMEOUT" : kind === "UNREACHABLE" ? "GATEWAY_UNREACHABLE" : `GATEWAY_HTTP_${detail.httpStatus ?? "?"}`);
@@ -563,6 +584,8 @@ export class GatewayError extends Error {
     this.endpoint = detail.endpoint ?? null;
     this.paymentType = detail.paymentType ?? null;
     this.bank = detail.bank ?? null;
+    this.paymentChannel = detail.paymentChannel ?? null;
+    this.customerMessage = detail.customerMessage ?? null;
   }
 }
 
@@ -573,28 +596,21 @@ function bridgeError(
     endpoint?: string;
     paymentType?: string;
     bank?: string;
+    paymentChannel?: string;
+    customerMessage?: string;
   } = {}
 ): GatewayError {
-  if (error.code === "TIMEOUT") return new GatewayError("TIMEOUT", context);
-  if (error.code === "UNREACHABLE") return new GatewayError("UNREACHABLE", context);
+  if (error.code === "TIMEOUT") return new GatewayError("TIMEOUT", { ...context, customerMessage: error.message_id });
+  if (error.code === "UNREACHABLE") return new GatewayError("UNREACHABLE", { ...context, customerMessage: error.message_id });
   return new GatewayError("HTTP", {
     httpStatus: error.httpStatus,
     statusCode: error.statusCode,
     statusMessage: error.message_debug,
     responseBody: error.responseBody,
     ...context,
+    customerMessage: error.message_id,
   });
 }
-
-// Metode internal → struktur charge Midtrans. Permata memakai payment_type
-// "permata" (bukan bank_transfer) sesuai dokumentasi resmi.
-const METHOD_CHARGE: Record<GatewayMethod, { paymentType: MidtransPaymentType; bank?: string }> = {
-  qris: { paymentType: "qris" },
-  bca_va: { paymentType: "bank_transfer", bank: "bca" },
-  bni_va: { paymentType: "bank_transfer", bank: "bni" },
-  bri_va: { paymentType: "bank_transfer", bank: "bri" },
-  permata_va: { paymentType: "permata" },
-};
 
 // Timestamp Midtrans berbentuk "YYYY-MM-DD HH:mm:ss" dalam GMT+7.
 function parseMidtransTime(value: unknown): Date | null {
@@ -609,7 +625,7 @@ function resolveExpiryMinutes(paymentType: string, requested?: number) {
   const fallback = Number(process.env.MIDTRANS_EXPIRY_MINUTES);
   const base = Number.isFinite(fallback) && fallback > 0
     ? Math.round(fallback)
-    : paymentType === "qris"
+    : ["qris", "gopay"].includes(paymentType)
       ? DEFAULT_EXPIRY_MINUTES
       : DEFAULT_VA_EXPIRY_MINUTES;
   const wanted = Number(requested);
@@ -631,6 +647,7 @@ function mapMidtransStatus(
       case "capture":
         return "completed";
       case "deny":
+      case "failure":
         return "failed";
       case "expire":
         return "expired";
@@ -654,44 +671,10 @@ function mapMidtransStatus(
   return "pending";
 }
 
-function extractVaNumber(data: any): string {
-  const list = Array.isArray(data?.va_numbers) ? data.va_numbers : [];
-  const fromList = list.map((v: any) => String(v?.va_number || "").trim()).find(Boolean);
-  return fromList || String(data?.permata_va_number || "").trim();
-}
-
-async function fetchQrImage(cfg: MidtransConfig, data: any): Promise<string> {
-  const actions = Array.isArray(data?.actions) ? data.actions : [];
-  const pick =
-    actions.find((a: any) => a?.name === "generate-qr-code") ||
-    actions.find((a: any) => String(a?.name || "").startsWith("generate-qr-code"));
-  const url = String(pick?.url || "").trim();
-  if (!url) throw new Error("GATEWAY_QR_UNAVAILABLE");
-  const res = await rawRequest(url, cfg, { accept: "image/png,image/*;q=0.9,application/json;q=0.8" });
-  if (!res.ok) throw new GatewayError("HTTP", { httpStatus: res.status, statusCode: res.status, statusMessage: "Gambar QR Midtrans tidak tersedia" });
-  const contentType = String(res.headers.get("content-type") || "").toLowerCase();
-  if (contentType.includes("json")) {
-    const json: any = await res.json().catch(() => null);
-    const qrString = String(json?.qr_string || json?.data?.qr_string || "").trim();
-    if (!qrString) throw new Error("GATEWAY_QR_UNAVAILABLE");
-    return QRCode.toDataURL(qrString, { margin: 1, width: QR_RENDER_WIDTH });
-  }
-  const bytes = Buffer.from(await res.arrayBuffer());
-  if (!bytes.length) throw new Error("GATEWAY_QR_UNAVAILABLE");
-  if (bytes.length > MAX_QR_IMAGE_BYTES) throw new Error("GATEWAY_QR_TOO_LARGE");
-  const mime = contentType.startsWith("image/") ? contentType.split(";")[0].trim() : "image/png";
-  return `data:${mime};base64,${bytes.toString("base64")}`;
-}
-
 export type GatewayItemDetail = { id: string; name: string; price: number };
 
 export type CreateGatewayTransactionOptions = {
-  // Dipakai untuk custom_expiry Midtrans supaya kedaluwarsa di gateway sama
-  // dengan batas pembayaran internal (mis. deadline_minutes Top Up).
   expiryMinutes?: number;
-  // Rincian item Midtrans: jumlah harga semua item WAJIB persis sama dengan
-  // gross_amount (Midtrans menolak charge kalau tidak cocok). Baris harga 0
-  // dibuang otomatis.
   itemDetails?: GatewayItemDetail[];
 };
 
@@ -703,76 +686,58 @@ export async function createGatewayTransaction(
 ): Promise<GatewayTransaction> {
   const cfg = readConfig();
   if (!cfg.serverKey) throw new Error("GATEWAY_NOT_CONFIGURED");
-  if (!isGatewayMethod(method)) throw new Error("GATEWAY_METHOD_NOT_SUPPORTED");
+  const definition = getActivePaymentMethod(method);
+  if (!definition) throw new Error("GATEWAY_METHOD_NOT_SUPPORTED");
 
-  const charge = METHOD_CHARGE[method];
-  // Midtrans menolak charge kalau jumlah item_details tidak sama dengan gross_amount;
-  // tolak lebih awal dengan penanda yang dikenal pemanggil lama.
   if (options.itemDetails?.length) {
     const itemsTotal = options.itemDetails
       .filter((item) => item.price > 0 && item.name)
       .reduce((sum, item) => sum + Math.round(item.price), 0);
     if (itemsTotal !== Math.round(amount)) throw new Error("GATEWAY_ITEM_TOTAL_MISMATCH");
   }
-  const result = await createCharge({
+
+  const result = await createSnapTransaction({
     orderId,
     grossAmount: amount,
-    paymentType: charge.paymentType,
-    bank: charge.bank as MidtransChargeRequest["bank"],
+    method,
     expiryMinutes: options.expiryMinutes,
     itemDetails: options.itemDetails,
   });
   if (!result.success) {
     throw bridgeError(result, {
       environment: cfg.isProduction ? "production" : "sandbox",
-      endpoint: `${cfg.baseUrl}/v2/charge`,
-      paymentType: charge.paymentType,
-      bank: charge.bank,
+      endpoint: `${cfg.snapBaseUrl}/snap/v1/transactions`,
+      paymentChannel: definition.snap_channel,
     });
   }
 
-  const data = result.data;
-  const txnId = String(data?.transaction_id || "").trim();
-  if (!txnId) throw new Error("GATEWAY_INVALID_RESPONSE");
-
   const grossAmount = Math.round(Number(amount));
-  const qrString = String(data?.qr_string || "").trim();
-  const transactionTime = parseMidtransTime(data?.transaction_time);
-  const expiredAt =
-    parseMidtransTime(data?.expiry_time) ||
-    parseMidtransTime(data?.expired_time) ||
-    new Date((transactionTime || new Date()).getTime() + resolveExpiryMinutes(charge.paymentType, options.expiryMinutes) * 60 * 1000);
-
-  const paymentNumber = method === "qris" ? qrString || (await fetchQrImage(cfg, data)) : extractVaNumber(data);
-  if (!paymentNumber) throw new Error(method === "qris" ? "GATEWAY_QR_UNAVAILABLE" : "GATEWAY_INVALID_RESPONSE");
-
+  const snapToken = String(result.data.token || "").trim();
+  const redirectUrl = String(result.data.redirect_url || "").trim();
   return {
-    txn_id: txnId,
-    order_id: String(data?.order_id || orderId),
-    // Respons charge Midtrans tidak memuat biaya MDR, jadi fee dinormalkan 0.
-    // Nominal yang ditagih ke pelanggan tetap dihitung oleh sistem biaya internal.
-    amount: Number(data?.gross_amount ?? grossAmount),
+    txn_id: "",
+    order_id: orderId,
+    amount: grossAmount,
     fee: 0,
-    total_payment: Number(data?.gross_amount ?? grossAmount),
+    total_payment: grossAmount,
     payment_method: method,
-    payment_number: paymentNumber,
-    qr_string: qrString || undefined,
-    expired_at: expiredAt.toISOString(),
-    status: mapMidtransStatus(data?.transaction_status, data?.fraud_status),
+    snap_token: snapToken,
+    redirect_url: redirectUrl,
+    expired_at: new Date(Date.now() + resolveExpiryMinutes(definition.snap_channel, options.expiryMinutes) * 60 * 1000).toISOString(),
+    status: "pending",
     completed_at: null,
   };
 }
 
-// Cross-check status langsung ke Midtrans. Endpoint ini menerima order_id maupun
-// transaction_id; kita selalu menyimpan transaction_id di gateway_txn_id /
-// provider_txn_id (wajib untuk BI SNAP & DANA).
-export async function getGatewayTransactionDetail(txnId: string): Promise<GatewayTransactionStatus> {
+// Cross-check status langsung ke Midtrans. Endpoint menerima order_id maupun
+// transaction_id; transaction_id hasil respons disimpan untuk pemeriksaan berikutnya.
+export async function getGatewayTransactionDetail(id: string): Promise<GatewayTransactionStatus> {
   const cfg = readConfig();
-  const result = await getTransactionStatus(txnId);
+  const result = await getTransactionStatus(id);
   if (!result.success) {
     throw bridgeError(result, {
       environment: cfg.isProduction ? "production" : "sandbox",
-      endpoint: `${cfg.baseUrl}/v2/${encodeURIComponent(txnId)}/status`,
+      endpoint: `${cfg.baseUrl}/v2/${encodeURIComponent(id)}/status`,
     });
   }
   const data = result.data;
@@ -782,9 +747,10 @@ export async function getGatewayTransactionDetail(txnId: string): Promise<Gatewa
     parseMidtransTime(data?.transaction_time) ||
     new Date();
   return {
-    txn_id: String(data?.transaction_id || txnId),
+    txn_id: String(data?.transaction_id || ""),
     order_id: data?.order_id ? String(data.order_id) : undefined,
     amount: Number(data?.gross_amount ?? 0),
+    fraud_status: data?.fraud_status ? String(data.fraud_status) : undefined,
     status,
     completed_at: status === "completed" ? completedAt.toISOString() : null,
   };

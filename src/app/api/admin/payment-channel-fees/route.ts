@@ -3,6 +3,7 @@ import { z } from "zod";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { calculateTopupFee, toChannelFeeInput } from "@/lib/topup-fee";
+import { GATEWAY_METHODS, isGatewayMethod } from "@/lib/payment-methods";
 
 const feeType = z.enum(["flat", "percent", "flat_percent"]);
 
@@ -36,7 +37,7 @@ async function requireAdmin(allowStaff: boolean) {
 export async function GET() {
   const auth = await requireAdmin(true); if (auth.error) return auth.error;
   const admin = createAdminClient();
-  const { data, error } = await admin.from("payment_channel_fees").select("*").order("channel_group", { ascending: true }).order("channel_code", { ascending: true });
+  const { data, error } = await admin.from("payment_channel_fees").select("*").in("channel_code", GATEWAY_METHODS).order("channel_group", { ascending: true }).order("channel_code", { ascending: true });
   if (error) return NextResponse.json({ message: "Gagal membaca daftar biaya channel. Pastikan migration v85 sudah dijalankan." }, { status: 500 });
   return NextResponse.json({ channels: data ?? [] });
 }
@@ -45,6 +46,7 @@ export async function PUT(request: Request) {
   const auth = await requireAdmin(false); if (auth.error) return auth.error;
   const parsed = channelSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return NextResponse.json({ message: parsed.error.issues[0]?.message || "Data channel tidak valid." }, { status: 400 });
+  if (!isGatewayMethod(parsed.data.channel_code)) return NextResponse.json({ message: "Channel tidak termasuk daftar metode aktif." }, { status: 400 });
   const { channel_code, label, channel_group, is_active, gateway_fee_type, gateway_fee_flat, gateway_fee_percent, gateway_fee_tax_percent, margin_type, margin_flat, margin_percent } = parsed.data;
   const min_amount = parsed.data.min_amount ?? null;
   const max_amount = parsed.data.max_amount ?? null;
@@ -78,6 +80,7 @@ export async function POST(request: Request) {
   const auth = await requireAdmin(true); if (auth.error) return auth.error;
   const parsed = simulateSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return NextResponse.json({ ok: false, message: parsed.error.issues[0]?.message || "Data simulasi tidak valid." }, { status: 400 });
+  if (!isGatewayMethod(parsed.data.channel_code)) return NextResponse.json({ ok: false, message: "Channel tidak termasuk daftar metode aktif." }, { status: 400 });
 
   const admin = createAdminClient();
   const { data: row, error } = await admin.from("payment_channel_fees").select("*").eq("channel_code", parsed.data.channel_code).maybeSingle();

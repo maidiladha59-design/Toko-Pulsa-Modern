@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { createClient } from '@/lib/supabase/server';
 import { createAdminClient } from '@/lib/supabase/admin';
-import { createGatewayTransaction, extractGatewayPaymentNumber, isGatewayConfigured, GATEWAY_METHODS, type GatewayMethod } from '@/lib/midtrans';
+import { cancelSnapTransaction, createGatewayTransaction, extractGatewayPaymentNumber, getSnapTokenFromRedirectUrl, isGatewayConfigured, GatewayError, GATEWAY_METHODS, type GatewayMethod } from '@/lib/midtrans';
 import { renderQrImage } from '@/lib/qr-image';
 import { fulfillPpobOrder } from '@/lib/ppob/fulfill';
 import { verifyTransactionPin } from '@/lib/security/transaction-pin';
@@ -16,7 +16,6 @@ const schema = z.object({
   pin: z.string().optional(),
 });
 
-// Midtrans Core API: QRIS + Virtual Account bca/bni/bri/permata.
 const allowedGateway = new Set<string>(GATEWAY_METHODS);
 
 export async function POST(request: Request) {
@@ -73,7 +72,7 @@ export async function POST(request: Request) {
     p_user_id: user.id,
     p_inquiry_id: inquiry.id,
     p_idempotency_key: idempotency_key,
-    p_payment_method: method === 'QRIS' ? 'QRIS' : 'BANK_VA',
+    p_payment_method: ['qris', 'gopay'].includes(gatewayMethod) ? 'QRIS' : 'BANK_VA',
     p_gateway_method: gatewayMethod,
   }).single();
   if (error || !order) {
@@ -84,28 +83,59 @@ export async function POST(request: Request) {
   }
 
   const o = order as { order_id: string; order_number: string; total_amount: number };
-  const { data: existing } = await admin.from('orders').select('payment_number,qris_payload,qris_expired_at,payment_method,status,total_amount').eq('id', o.order_id).single();
+  const { data: existing } = await admin.from('orders').select('payment_number,qris_payload,qris_expired_at,gateway_snap_redirect_url,payment_method,status,total_amount').eq('id', o.order_id).single();
+  if (existing?.gateway_snap_redirect_url && existing.status === 'PENDING') {
+    return NextResponse.json({ order_id:o.order_id, order_number:o.order_number, amount:existing.total_amount, payment_method:existing.payment_method, gateway_method:gatewayMethod, payment_number:null, redirect_url:existing.gateway_snap_redirect_url, expired_at:existing.qris_expired_at, qris_image:null }, { status:201 });
+  }
   const existingNumber = existing?.payment_number || existing?.qris_payload;
   if (existingNumber && existing?.status === 'PENDING') {
     const isQris = existing.payment_method === 'QRIS';
-    return NextResponse.json({ order_id:o.order_id, order_number:o.order_number, amount:existing.total_amount, payment_method:existing.payment_method, gateway_method:gatewayMethod, payment_number:existingNumber, expired_at:existing.qris_expired_at, qris_image:isQris ? await renderQrImage(existingNumber, 360) : null }, { status:201 });
+    return NextResponse.json({ order_id:o.order_id, order_number:o.order_number, amount:existing.total_amount, payment_method:existing.payment_method, gateway_method:gatewayMethod, payment_number:existingNumber, redirect_url:null, expired_at:existing.qris_expired_at, qris_image:isQris ? await renderQrImage(existingNumber, 360) : null }, { status:201 });
   }
 
+  let snapRedirectUrl: string | null = null;
   try {
     const payment = await createGatewayTransaction(o.order_number, o.total_amount, gatewayMethod as GatewayMethod);
-    const isQris = gatewayMethod === 'qris';
+    const isQris = ['qris', 'gopay'].includes(gatewayMethod);
     const paymentNumber = extractGatewayPaymentNumber(payment);
     const totalPayment = payment.total_payment ?? o.total_amount;
-    if (!payment.txn_id || !paymentNumber) throw new Error('GATEWAY_INVALID_RESPONSE');
-    const { error: saveError } = await admin.from('orders').update({
-      payment_method:isQris?'QRIS':'BANK_VA', gateway_reference:o.order_number, gateway_txn_id:payment.txn_id, gateway_method:gatewayMethod,
-      payment_number:paymentNumber, qris_payload:isQris?paymentNumber:null,
-      qris_expired_at:payment.expired_at, gateway_fee:payment.fee ?? 0, gateway_total_payment:totalPayment, updated_at:new Date().toISOString()
-    }).eq('id',o.order_id).eq('status','PENDING');
+    snapRedirectUrl = payment.redirect_url || null;
+    if (!snapRedirectUrl) throw new Error('GATEWAY_INVALID_RESPONSE');
+    const updatePayload: Record<string, unknown> = {
+      payment_method:isQris?'QRIS':'BANK_VA', gateway_reference:o.order_number, gateway_method:gatewayMethod,
+      payment_number:paymentNumber || null, qris_payload:isQris && paymentNumber ? paymentNumber : null,
+      qris_expired_at:payment.expired_at, gateway_snap_redirect_url:snapRedirectUrl,
+      gateway_fee:payment.fee ?? 0, gateway_total_payment:totalPayment, updated_at:new Date().toISOString()
+    };
+    if (payment.txn_id) updatePayload.gateway_txn_id = payment.txn_id;
+    const { error: saveError } = await admin.from('orders').update(updatePayload).eq('id',o.order_id).eq('status','PENDING');
     if (saveError) throw saveError;
-    return NextResponse.json({ order_id:o.order_id, order_number:o.order_number, amount:totalPayment, base_amount:payment.amount, fee:payment.fee ?? 0, payment_method:isQris?'QRIS':'BANK_VA', gateway_method:gatewayMethod, payment_number:paymentNumber, expired_at:payment.expired_at, qris_image:isQris?await renderQrImage(paymentNumber, 360):null }, { status:201 });
+    return NextResponse.json({ order_id:o.order_id, order_number:o.order_number, amount:totalPayment, base_amount:payment.amount, fee:payment.fee ?? 0, payment_method:isQris?'QRIS':'BANK_VA', gateway_method:gatewayMethod, payment_number:paymentNumber || null, redirect_url:snapRedirectUrl, expired_at:payment.expired_at, qris_image:isQris && paymentNumber ? await renderQrImage(paymentNumber, 360) : null }, { status:201 });
   } catch (e) {
-    await admin.from('orders').update({ status:'FAILED', updated_at:new Date().toISOString() }).eq('id',o.order_id).eq('status','PENDING');
-    return NextResponse.json({ message:'Gagal membuat instruksi pembayaran.' }, { status:502 });
+    if (snapRedirectUrl) {
+      const token = getSnapTokenFromRedirectUrl(snapRedirectUrl);
+      const cancellation = token ? await cancelSnapTransaction(token) : null;
+      if (cancellation?.success) {
+        await admin.from('orders').update({ status:'FAILED', updated_at:new Date().toISOString() }).eq('id',o.order_id).eq('status','PENDING');
+      } else {
+        console.error('[ppob/postpaid] pembatalan Snap gagal', JSON.stringify({ order_id:o.order_id, code:cancellation && !cancellation.success ? cancellation.code : 'SNAP_TOKEN_MISSING' }));
+      }
+    } else {
+      await admin.from('orders').update({ status:'FAILED', updated_at:new Date().toISOString() }).eq('id',o.order_id).eq('status','PENDING');
+    }
+    const gateway = e instanceof GatewayError ? e : null;
+    console.error('[ppob/postpaid] gagal membuat pembayaran', JSON.stringify({
+      order_id:o.order_id,
+      gateway_method:gatewayMethod,
+      payment_channel:gateway?.paymentChannel ?? null,
+      environment:gateway?.environment ?? null,
+      endpoint:gateway?.endpoint ?? null,
+      http_status:gateway?.httpStatus ?? null,
+      status_code:gateway?.statusCode ?? null,
+      status_message:gateway?.statusMessage ?? null,
+      response_body:gateway?.responseBody ?? null,
+      error:gateway ? null : e instanceof Error ? e.message : String(e),
+    }));
+    return NextResponse.json({ message:gateway?.customerMessage || 'Gagal membuat instruksi pembayaran.' }, { status:502 });
   }
 }

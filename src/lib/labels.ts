@@ -134,12 +134,16 @@ export function receiptStatusText(status: string | null | undefined): string {
 }
 
 const CHANNEL_LABELS: Record<string, string> = {
-  qris: "QRIS",
+  qris: "GoPay Dynamic QRIS",
+  bsi_va: "Virtual Account BSI",
+  cimb_va: "Virtual Account CIMB Niaga",
   bca_va: "Virtual Account BCA",
   bni_va: "Virtual Account BNI",
   bri_va: "Virtual Account BRI",
-  permata_va: "Virtual Account Permata",
-  cimb_va: "Virtual Account CIMB Niaga",
+  mandiri_bill: "Mandiri Bill",
+  echannel: "Mandiri Bill",
+  permata_va: "Virtual Account PermataBank",
+  gopay: "GoPay",
   atm_bersama_va: "Virtual Account ATM Bersama",
   artha_graha_va: "Virtual Account Artha Graha",
   maybank_va: "Virtual Account Maybank",

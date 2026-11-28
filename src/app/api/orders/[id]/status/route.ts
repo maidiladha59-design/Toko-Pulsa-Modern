@@ -11,7 +11,7 @@ export async function GET(_request: Request, { params }: { params: { id: string 
 
   const { data: order } = await supabase
     .from("orders")
-    .select("id, user_id, status, payment_method, gateway_reference, gateway_txn_id, gateway_method, total_amount, qris_expired_at")
+    .select("id, order_number, user_id, status, payment_method, gateway_reference, gateway_txn_id, gateway_method, total_amount, qris_expired_at")
     .eq("id", params.id)
     .single();
 
@@ -24,48 +24,50 @@ export async function GET(_request: Request, { params }: { params: { id: string 
   }
 
   const admin = createAdminClient();
+  const lookupId = order.gateway_txn_id || order.gateway_reference || order.order_number;
 
-  // Midtrans memeriksa status lewat transaction_id (orders.gateway_txn_id).
-  // Endpoint status Midtrans menerima transaction_id maupun order_id, tapi kita
-  // selalu memakai transaction_id supaya aman untuk semua metode pembayaran.
-  // Order lama tanpa gateway_txn_id tidak bisa dicek; statusnya diselesaikan
-  // oleh webhook atau kedaluwarsa.
-  if (isGatewayConfigured() && order.gateway_txn_id) {
-  try {
-    const detail = await getGatewayTransactionDetail(order.gateway_txn_id);
-
-    if (
-      detail.status === "completed" &&
-      detail.txn_id === order.gateway_txn_id &&
-      Number(detail.amount) === Number(order.total_amount)
-    ) {
-      const { error } = await admin.rpc("confirm_gateway_payment", { p_order_id: order.id });
-      if (error) console.error("CONFIRM GATEWAY PAYMENT ERROR:", error);
-      else {
-        // Bila webhook terlewat, fulfillment PPOB tetap harus jalan (klaim atomik
-        // mencegah pengiriman ganda ke provider).
-        try { await fulfillPpobOrder(order.id); } catch (e) { console.error("PPOB FULFILL (STATUS POLL) ERROR:", e); }
+  if (isGatewayConfigured() && lookupId) {
+    try {
+      const detail = await getGatewayTransactionDetail(lookupId);
+      if (detail.order_id !== (order.gateway_reference || order.order_number) || Number(detail.amount) !== Number(order.total_amount)) {
+        console.error("[orders/status] respons status tidak cocok", JSON.stringify({ order_id: order.id }));
+        return NextResponse.json({ status: "PENDING" });
       }
 
-      const { data: refreshed } = await admin
-        .from("orders")
-        .select("status")
-        .eq("id", order.id)
-        .single();
+      if (detail.txn_id) {
+        await admin.from("orders").update({ gateway_txn_id: detail.txn_id, updated_at: new Date().toISOString() })
+          .eq("id", order.id).eq("status", "PENDING");
+      }
 
-      return NextResponse.json({ status: refreshed?.status || "PROCESSING" });
-    }
+      if (detail.status === "completed") {
+        const { error } = await admin.rpc("confirm_gateway_payment", { p_order_id: order.id });
+        if (error) console.error("CONFIRM GATEWAY PAYMENT ERROR:", JSON.stringify({ order_id: order.id, code: error.code || null }));
+        else {
+          try { await fulfillPpobOrder(order.id); } catch (error: any) {
+            console.error("PPOB FULFILL (STATUS POLL) ERROR:", JSON.stringify({ order_id: order.id, code: error?.code || error?.name || "UNKNOWN" }));
+          }
+        }
 
-    if (isGatewayFailedStatus(detail.status)) {
-      await admin.from("orders")
-        .update({ status: "FAILED", updated_at: new Date().toISOString() })
-        .eq("id", order.id)
-        .eq("status", "PENDING");
-      return NextResponse.json({ status: "FAILED" });
+        const { data: refreshed } = await admin.from("orders").select("status").eq("id", order.id).single();
+        return NextResponse.json({ status: refreshed?.status || "PROCESSING" });
+      }
+
+      if (isGatewayFailedStatus(detail.status)) {
+        await admin.from("orders")
+          .update({ status: "FAILED", updated_at: new Date().toISOString() })
+          .eq("id", order.id)
+          .eq("status", "PENDING");
+        return NextResponse.json({ status: "FAILED" });
+      }
+    } catch (error: any) {
+      console.error("PAYMENT STATUS CHECK ERROR:", JSON.stringify({
+        order_id: order.id,
+        code: error?.code || null,
+        http_status: error?.httpStatus ?? null,
+        status_code: error?.statusCode ?? null,
+        response_body: error?.responseBody ?? null,
+      }));
     }
-  } catch (error) {
-    console.error("PAYMENT STATUS CHECK ERROR:", error);
-  }
   }
 
   if (order.qris_expired_at && new Date(order.qris_expired_at).getTime() < Date.now()) {

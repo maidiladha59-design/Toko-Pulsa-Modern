@@ -12,7 +12,7 @@ for (const file of files) {
   if (!byVersion.has(v)) byVersion.set(v, []);
   byVersion.get(v).push(file);
 }
-const required = [5,6,7,8,9,10,11,13,14,15,16,18,19,21,24,25,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,73,75,76,77,78,79,80,81,82,83,85,86,87,88,89,90,93,94,97,98,99,100,105,106,107,108,109,110];
+const required = [5,6,7,8,9,10,11,13,14,15,16,18,19,21,24,25,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,73,75,76,77,78,79,80,81,82,83,85,86,87,88,89,90,93,94,97,98,99,100,105,106,107,108,109,110,112];
 const missing = required.filter(v => !byVersion.has(v));
 const duplicateVersions = [...byVersion.entries()].filter(([, list]) => list.length > 1);
 const errors = [];
@@ -72,6 +72,7 @@ const checks = [
   ['v108', 'migrations_v108_admin_export.sql', ['admin_role_permissions', "'export'", 'on conflict (role, permission) do nothing', 'audit_logs']],
   ['v109', 'migrations_v109_theme_defaults.sql', ["'theme_settings'", '"primary": "#1573d1"', '"accent": "#7bd32a"', '"preset": "neon-blue"', 'on conflict (key) do update', "value = '{}'::jsonb", 'where public.site_settings.value is null', 'updated_at = timezone']],
   ['v110', 'migrations_v110_bottom_nav.sql', ['site_settings_public_read', "'bottom_nav_shop'", "'bottom_nav_admin'", "'operator_settings'", "'pages_settings'", 'on conflict (key) do nothing']],
+  ['v112', 'migrations_v112_midtrans_snap_active_methods.sql', ['gateway_snap_redirect_url', 'validate_gateway_payment_method', "'bsi_va'", "'cimb_va'", "'mandiri_bill'", "'gopay'", "'qris'", 'create_ppob_postpaid_gateway_order']],
 ];
 for (const [label, file, needles] of checks) {
   const p = path.join(dir, file);

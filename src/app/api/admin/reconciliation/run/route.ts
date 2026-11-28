@@ -22,16 +22,22 @@ export async function POST() {
   for (const t of topups || []) {
     try {
       let provider: any = null;
-      if (isGatewayConfigured() && ["PENDING","VERIFYING"].includes(t.status) && t.provider_txn_id && t.payment_amount) {
-        provider = await getGatewayTransactionDetail(t.provider_txn_id);
+      const lookupId = t.provider_txn_id || t.provider_order_id;
+      if (isGatewayConfigured() && ["PENDING","VERIFYING"].includes(t.status) && lookupId && t.payment_amount) {
+        provider = await getGatewayTransactionDetail(lookupId);
+        if (provider.txn_id && provider.txn_id !== t.provider_txn_id) {
+          await admin.from("topups").update({ provider_txn_id: provider.txn_id, updated_at: new Date().toISOString() })
+            .eq("id", t.id).in("status", ["PENDING","VERIFYING"]);
+        }
         const { data: internal } = await admin.rpc("reconcile_internal_financial_record", { p_source_type: "TOPUP", p_source_id: t.id });
+        const mismatch = provider.order_id !== t.provider_order_id || Number(provider.amount) !== Number(t.payment_amount);
         await admin.from("payment_reconciliation").upsert({
           source_type: "TOPUP", source_id: t.id, provider: GATEWAY_PROVIDER, internal_status: t.status,
           provider_status: provider.status, internal_amount: Number(t.payment_amount), provider_amount: Number(provider.amount),
-          state: internal?.state || "REVIEW",
-          discrepancy: internal?.discrepancy || (provider.status === "completed" && t.status !== "APPROVED" ? "Midtrans completed tetapi Top Up belum APPROVED" : null),
+          state: mismatch ? "MISMATCH" : internal?.state || "REVIEW",
+          discrepancy: mismatch ? "Order ID atau nominal Midtrans berbeda dari data internal." : internal?.discrepancy || (provider.status === "completed" && t.status !== "APPROVED" ? "Midtrans completed tetapi Top Up belum APPROVED" : null),
           wallet_amount: internal?.wallet_amount ?? null,
-          checked_at: new Date().toISOString(), metadata: { runner: "v41", payment_method: t.payment_method }
+          checked_at: new Date().toISOString(), metadata: { runner: "v112", payment_method: t.payment_method }
         }, { onConflict: "source_type,source_id" });
       } else {
         const { data } = await admin.rpc("reconcile_internal_financial_record", { p_source_type: "TOPUP", p_source_id: t.id });
@@ -44,15 +50,21 @@ export async function POST() {
   const { data: orders } = await admin.from("orders").select("id,order_number,total_amount,status,payment_method,gateway_method,gateway_reference,gateway_txn_id,paid_at").in("payment_method", ["QRIS","BANK_VA"]).order("created_at", { ascending: false }).limit(100);
   for (const o of orders || []) {
     try {
-      if (isGatewayConfigured() && ["PENDING","PROCESSING"].includes(o.status) && o.gateway_txn_id) {
-        const provider = await getGatewayTransactionDetail(o.gateway_txn_id);
+      const lookupId = o.gateway_txn_id || o.gateway_reference || o.order_number;
+      if (isGatewayConfigured() && ["PENDING","PROCESSING"].includes(o.status) && lookupId) {
+        const provider = await getGatewayTransactionDetail(lookupId);
+        if (provider.txn_id && provider.txn_id !== o.gateway_txn_id) {
+          await admin.from("orders").update({ gateway_txn_id: provider.txn_id, updated_at: new Date().toISOString() })
+            .eq("id", o.id).eq("status", "PENDING");
+        }
         const { data: internal } = await admin.rpc("reconcile_internal_financial_record", { p_source_type: "ORDER", p_source_id: o.id });
+        const mismatch = provider.order_id !== (o.gateway_reference || o.order_number) || Number(provider.amount) !== Number(o.total_amount);
         await admin.from("payment_reconciliation").upsert({
           source_type: "ORDER", source_id: o.id, provider: GATEWAY_PROVIDER, internal_status: o.status, provider_status: provider.status,
-          internal_amount: Number(o.total_amount), provider_amount: Number(provider.amount), state: internal?.state || "REVIEW",
+          internal_amount: Number(o.total_amount), provider_amount: Number(provider.amount), state: mismatch ? "MISMATCH" : internal?.state || "REVIEW",
           wallet_amount: internal?.wallet_amount ?? null,
-          discrepancy: internal?.discrepancy || (provider.status === "completed" && o.status === "FAILED" ? "Midtrans completed tetapi order FAILED" : null),
-          checked_at: new Date().toISOString(), metadata: { runner: "v41", order_number: o.order_number, gateway_method: o.gateway_method }
+          discrepancy: mismatch ? "Order ID atau nominal Midtrans berbeda dari data order." : internal?.discrepancy || (provider.status === "completed" && o.status === "FAILED" ? "Midtrans completed tetapi order FAILED" : null),
+          checked_at: new Date().toISOString(), metadata: { runner: "v112", order_number: o.order_number, gateway_method: o.gateway_method }
         }, { onConflict: "source_type,source_id" });
       } else await admin.rpc("reconcile_internal_financial_record", { p_source_type: "ORDER", p_source_id: o.id });
       checked.push({ source_type: "ORDER", source_id: o.id });

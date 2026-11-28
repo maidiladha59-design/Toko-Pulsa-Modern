@@ -3,13 +3,13 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { createGatewayTransaction, extractGatewayPaymentNumber, isGatewayConfigured, GatewayError, GATEWAY_PROVIDER, GATEWAY_METHODS, type GatewayMethod } from "@/lib/midtrans";
+import { cancelSnapTransaction, createGatewayTransaction, extractGatewayPaymentNumber, getSnapTokenFromRedirectUrl, isGatewayConfigured, GatewayError, GATEWAY_PROVIDER, GATEWAY_METHODS, type GatewayMethod } from "@/lib/midtrans";
+import { getActivePaymentMethod } from "@/lib/payment-methods";
 import { calculateTopupFee, FEE_FORMULA_VERSION, toChannelFeeInput, type FeeBreakdown } from "@/lib/topup-fee";
 import { checkKycLimit } from "@/lib/kyc-limits-server";
-import { paymentMethodLabel } from "@/lib/labels";
 
-// Midtrans Core API: QRIS + Virtual Account bca/bni/bri/permata.
 const METHODS = GATEWAY_METHODS;
+const METHOD_UNAVAILABLE = "Metode ini sedang tidak tersedia. Silakan pilih metode lain.";
 const bodySchema = z.object({ amount: z.number().int().positive(), method: z.enum(METHODS).default("qris"), idempotency_key: z.string().min(10).max(120) });
 
 type FeeConfig = { enabled: boolean; fee_type: "FIXED" | "PERCENTAGE"; fee_value: number; min_topup: number; max_topup: number };
@@ -44,9 +44,35 @@ async function getFeeConfig(admin: ReturnType<typeof createAdminClient>, group: 
   return { ...data, fee_value: Number(data.fee_value), min_topup: Number(data.min_topup), max_topup: Number(data.max_topup) } as FeeConfig;
 }
 function feeGroup(method: string) {
-  if (method === "qris") return "qris";
-  if (["bnc_va","sampoerna_va","maybank_va"].includes(method)) return "bank_digital";
-  return "bank";
+  return getActivePaymentMethod(method)?.fee_group || "bank";
+}
+
+async function isMethodEnabled(admin: ReturnType<typeof createAdminClient>, method: string) {
+  const { data } = await admin.from("topup_payment_methods").select("is_active").eq("provider_method", method).maybeSingle();
+  return data?.is_active !== false;
+}
+
+function topupResponse(row: Record<string, any>) {
+  const pending = ["PENDING", "VERIFYING"].includes(String(row.status));
+  return {
+    ok: true,
+    id: row.id,
+    amount: row.amount,
+    saldo_masuk: row.fee_snapshot?.saldo_masuk ?? row.amount,
+    admin_fee: row.admin_fee ?? 0,
+    biaya_gateway: row.fee_snapshot?.biaya_gateway ?? null,
+    total_biaya: row.fee_snapshot?.biaya_gateway != null && row.fee_snapshot?.biaya_admin != null ? Number(row.fee_snapshot.biaya_gateway) + Number(row.fee_snapshot.biaya_admin) : null,
+    payment_amount: row.payment_amount ?? row.amount + (row.admin_fee ?? 0),
+    status: row.status,
+    order_id: row.provider_order_id,
+    payment_method: row.payment_method,
+    payment_number: row.payment_number || null,
+    redirect_url: pending ? row.gateway_snap_redirect_url || null : null,
+    fee: row.gateway_fee ?? 0,
+    total_payment: row.gateway_total_payment,
+    expired_at: row.expires_at,
+    ...snapshotFields(row.fee_snapshot),
+  };
 }
 
 // Kolom rincian biaya dari snapshot tarif (jsonb) untuk respons idempoten.
@@ -70,6 +96,9 @@ export async function GET(request: Request) {
   try {
     const admin = createAdminClient();
     const method = new URL(request.url).searchParams.get("method") || "qris";
+    if (!getActivePaymentMethod(method) || !(await isMethodEnabled(admin, method))) {
+      return NextResponse.json({ message: METHOD_UNAVAILABLE }, { status: 400 });
+    }
     const cfg = await getFeeConfig(admin, feeGroup(method));
     const deadline_minutes = await getDeadlineMinutes(admin);
     const tiers = await getActiveTiers(admin);
@@ -94,6 +123,7 @@ export async function POST(request: Request) {
   let step = "auth";
   let orderId: string | null = null;
   let topupId: string | null = null;
+  let snapRedirectUrl: string | null = null;
   let chargeMethod: GatewayMethod | null = null;
   try {
     const { data: { user } } = await supabase.auth.getUser();
@@ -122,14 +152,18 @@ export async function POST(request: Request) {
 
     const { amount, method, idempotency_key } = parsed.data;
     chargeMethod = method;
+    step = "check_method";
+    if (!(await isMethodEnabled(admin, method))) {
+      return NextResponse.json({ ok: false, error: METHOD_UNAVAILABLE, code: "METHOD_UNAVAILABLE" }, { status: 400 });
+    }
     const deadlineMinutes = await getDeadlineMinutes(admin);
     // Expire stale unpaid top-up before enforcing the one-active-top-up rule.
     step = "check_active_topup";
-    const { data: activeTopup } = await admin.from("topups").select("id,status,expires_at,amount,payment_amount,payment_method,payment_number,provider_order_id,admin_fee,gateway_fee,gateway_total_payment,idempotency_key").eq("user_id", user.id).in("status", ["PENDING","VERIFYING"]).order("created_at", { ascending: false }).limit(1).maybeSingle();
+    const { data: activeTopup } = await admin.from("topups").select("id,status,expires_at,amount,payment_amount,payment_method,payment_number,gateway_snap_redirect_url,provider_order_id,admin_fee,gateway_fee,gateway_total_payment,idempotency_key,fee_snapshot").eq("user_id", user.id).in("status", ["PENDING","VERIFYING"]).order("created_at", { ascending: false }).limit(1).maybeSingle();
     if (activeTopup?.expires_at && new Date(activeTopup.expires_at).getTime() <= Date.now()) {
       await admin.from("topups").update({ status: "EXPIRED", updated_at: new Date().toISOString() }).eq("id", activeTopup.id).in("status", ["PENDING","VERIFYING"]);
     } else if (activeTopup && activeTopup.provider_order_id && activeTopup.idempotency_key !== idempotency_key) {
-      return NextResponse.json({ ok: false, error: "Masih ada Top Up yang belum selesai. Selesaikan pembayaran atau batalkan Top Up sebelumnya terlebih dahulu.", code: "ACTIVE_TOPUP_EXISTS", active_topup: activeTopup }, { status: 409 });
+      return NextResponse.json({ ok: false, error: "Masih ada Top Up yang belum selesai. Selesaikan pembayaran atau batalkan Top Up sebelumnya terlebih dahulu.", code: "ACTIVE_TOPUP_EXISTS", active_topup: { ...topupResponse(activeTopup), ok: false } }, { status: 409 });
     }
 
     step = "channel_fee";
@@ -145,6 +179,9 @@ export async function POST(request: Request) {
     let feeType: string;
     let feeRate: number | null;
     if (channelRow) {
+      if (!channelRow.is_active) {
+        return NextResponse.json({ ok: false, error: METHOD_UNAVAILABLE, code: "METHOD_UNAVAILABLE" }, { status: 400 });
+      }
       const feeResult = calculateTopupFee(toChannelFeeInput(channelRow), amount);
       if (!feeResult.ok) return NextResponse.json({ ok: false, error: feeResult.error, code: feeResult.code }, { status: 400 });
       channelFee = feeResult;
@@ -181,9 +218,9 @@ export async function POST(request: Request) {
     }
 
     step = "check_existing";
-    const { data: existing } = await admin.from("topups").select("id, amount, admin_fee, payment_amount, status, provider_order_id, payment_method, payment_number, gateway_fee, gateway_total_payment, expires_at, fee_snapshot").eq("idempotency_key", idempotency_key).eq("user_id", user.id).maybeSingle();
+    const { data: existing } = await admin.from("topups").select("id, amount, admin_fee, payment_amount, status, provider_order_id, payment_method, payment_number, gateway_snap_redirect_url, gateway_fee, gateway_total_payment, expires_at, fee_snapshot").eq("idempotency_key", idempotency_key).eq("user_id", user.id).maybeSingle();
     if (existing?.provider_order_id && ["PENDING", "VERIFYING"].includes(existing.status)) {
-      return NextResponse.json({ ok: true, id: existing.id, amount: existing.amount, admin_fee: existing.admin_fee ?? 0, payment_amount: existing.payment_amount ?? existing.amount + (existing.admin_fee ?? 0), status: existing.status, order_id: existing.provider_order_id, payment_method: existing.payment_method, payment_number: existing.payment_number, fee: existing.gateway_fee ?? 0, total_payment: existing.gateway_total_payment, expired_at: existing.expires_at, ...snapshotFields(existing.fee_snapshot) }, { status: 200 });
+      return NextResponse.json(topupResponse(existing), { status: 200 });
     }
 
     step = "kyc_limit";
@@ -200,8 +237,8 @@ export async function POST(request: Request) {
     if (feeSnapshot) insertPayload.fee_snapshot = feeSnapshot;
     const { data: topup, error: insertError } = await admin.from("topups").insert(insertPayload).select("id").single();
     if (insertError || !topup) {
-      const { data: raced } = await admin.from("topups").select("id, amount, admin_fee, payment_amount, status, provider_order_id, payment_method, payment_number, gateway_fee, gateway_total_payment, expires_at, fee_snapshot").eq("idempotency_key", idempotency_key).eq("user_id", user.id).maybeSingle();
-      if (raced?.provider_order_id) return NextResponse.json({ ok: true, id: raced.id, amount: raced.amount, admin_fee: raced.admin_fee ?? 0, payment_amount: raced.payment_amount ?? raced.amount + (raced.admin_fee ?? 0), status: raced.status, order_id: raced.provider_order_id, payment_method: raced.payment_method, payment_number: raced.payment_number, fee: raced.gateway_fee ?? 0, total_payment: raced.gateway_total_payment, expired_at: raced.expires_at, ...snapshotFields(raced.fee_snapshot) }, { status: 200 });
+      const { data: raced } = await admin.from("topups").select("id, amount, admin_fee, payment_amount, status, provider_order_id, payment_method, payment_number, gateway_snap_redirect_url, gateway_fee, gateway_total_payment, expires_at, fee_snapshot").eq("idempotency_key", idempotency_key).eq("user_id", user.id).maybeSingle();
+      if (raced?.provider_order_id) return NextResponse.json(topupResponse(raced), { status: 200 });
       console.error("[topup] gagal insert", JSON.stringify({ step, order_id: orderId, message: insertError?.message?.includes("fee_snapshot") ? "kolom fee_snapshot belum ada (migration v85 belum dijalankan)" : null }));
       return NextResponse.json({ ok: false, error: "Gagal membuat transaksi Top Up.", code: "TOPUP_CREATE_FAILED" }, { status: 500 });
     }
@@ -216,24 +253,43 @@ export async function POST(request: Request) {
     ] : undefined;
     const payment = await createGatewayTransaction(providerOrderId, paymentAmount, method, { expiryMinutes: deadlineMinutes, itemDetails });
     const paymentNumber = extractGatewayPaymentNumber(payment);
+    snapRedirectUrl = payment.redirect_url || null;
     const providerExpiry = new Date(payment.expired_at).getTime();
     const adminExpiry = Date.now() + deadlineMinutes * 60 * 1000;
     const effectiveExpiry = new Date(Math.min(providerExpiry, adminExpiry)).toISOString();
 
     step = "update_topup";
-    const { error: updateError } = await admin.from("topups").update({
-      payment_number: paymentNumber,
-      provider_txn_id: payment.txn_id,
+    const updatePayload: Record<string, unknown> = {
+      payment_number: paymentNumber || null,
+      gateway_snap_redirect_url: snapRedirectUrl,
       gateway_fee: payment.fee ?? 0,
       gateway_total_payment: payment.total_payment ?? paymentAmount,
       expires_at: effectiveExpiry,
       updated_at: new Date().toISOString(),
-    }).eq("id", topup.id).eq("status", "PENDING");
+    };
+    if (payment.txn_id) updatePayload.provider_txn_id = payment.txn_id;
+    const { error: updateError } = await admin.from("topups").update(updatePayload).eq("id", topup.id).eq("status", "PENDING");
     if (updateError) throw updateError;
-    return NextResponse.json({ ok: true, id: topup.id, amount, saldo_masuk: channelFee?.saldo_masuk ?? amount, admin_fee: adminFee, biaya_gateway: channelFee?.biaya_gateway ?? null, total_biaya: channelFee?.total_biaya ?? null, payment_amount: paymentAmount, status: "PENDING", order_id: providerOrderId, payment_method: payment.payment_method, payment_number: paymentNumber, fee: payment.fee ?? 0, total_payment: payment.total_payment ?? paymentAmount, expired_at: effectiveExpiry, fee_snapshot: feeSnapshot }, { status: 201 });
+    return NextResponse.json({ ok: true, id: topup.id, amount, saldo_masuk: channelFee?.saldo_masuk ?? amount, admin_fee: adminFee, biaya_gateway: channelFee?.biaya_gateway ?? null, total_biaya: channelFee?.total_biaya ?? null, payment_amount: paymentAmount, status: "PENDING", order_id: providerOrderId, payment_method: payment.payment_method, payment_number: paymentNumber || null, redirect_url: snapRedirectUrl, fee: payment.fee ?? 0, total_payment: payment.total_payment ?? paymentAmount, expired_at: effectiveExpiry, fee_snapshot: feeSnapshot }, { status: 201 });
   } catch (error) {
-    // Top up PENDING yang sudah dibuat dibatalkan supaya user bisa mencoba lagi.
-    if (topupId) {
+    if (topupId && snapRedirectUrl) {
+      const { data: current } = await admin.from("topups").select("status").eq("id", topupId).maybeSingle();
+      if (current && ["PENDING", "VERIFYING"].includes(current.status)) {
+        const token = getSnapTokenFromRedirectUrl(snapRedirectUrl);
+        const cancellation = token ? await cancelSnapTransaction(token) : null;
+        if (cancellation?.success) {
+          await admin.from("topups").update({ status: "CANCELLED", updated_at: new Date().toISOString() }).eq("id", topupId).in("status", ["PENDING", "VERIFYING"]);
+        } else {
+          console.error("[topup] pembatalan Snap gagal; transaksi lokal dibiarkan aktif", JSON.stringify({
+            step,
+            order_id: orderId,
+            code: cancellation && !cancellation.success ? cancellation.code : "SNAP_TOKEN_MISSING",
+            http_status: cancellation && !cancellation.success ? cancellation.httpStatus : null,
+            response_body: cancellation && !cancellation.success ? cancellation.responseBody : null,
+          }));
+        }
+      }
+    } else if (topupId) {
       await admin.from("topups").update({ status: "CANCELLED", updated_at: new Date().toISOString() }).eq("id", topupId).eq("status", "PENDING");
     }
     // Log tanpa kredensial & tanpa data pribadi user: hanya konteks charge,
@@ -243,8 +299,7 @@ export async function POST(request: Request) {
       step,
       order_id: orderId,
       payment_method: chargeMethod,
-      payment_type: gateway?.paymentType ?? null,
-      bank: gateway?.bank ?? null,
+      payment_channel: gateway?.paymentChannel ?? null,
       environment: gateway?.environment ?? null,
       endpoint: gateway?.endpoint ?? null,
       server_key_set: serverKeySet,
@@ -255,13 +310,12 @@ export async function POST(request: Request) {
       response_body: gateway?.responseBody ?? null,
       error: gateway ? null : error instanceof Error ? error.message : String(error),
     }));
-    const midtransCode = Number(gateway?.statusCode);
+    const midtransCode = Number(gateway?.statusCode ?? gateway?.httpStatus);
     if (gateway?.kind === "TIMEOUT") return NextResponse.json({ ok: false, error: "Penyedia pembayaran lambat merespons, coba lagi", code: "GATEWAY_TIMEOUT" }, { status: 504 });
     if (gateway?.kind === "UNREACHABLE") return NextResponse.json({ ok: false, error: "Tidak dapat terhubung ke penyedia pembayaran. Periksa koneksi lalu coba lagi.", code: "GATEWAY_UNREACHABLE" }, { status: 502 });
     if (midtransCode === 401) return NextResponse.json({ ok: false, error: "Konfigurasi pembayaran belum valid. Silakan hubungi admin.", code: "GATEWAY_AUTH_INVALID" }, { status: 502 });
     if (midtransCode === 402) {
-      const methodLabel = paymentMethodLabel(chargeMethod);
-      return NextResponse.json({ ok: false, error: `Pembayaran melalui ${methodLabel} belum diaktifkan pada akun pembayaran kami. Silakan pilih metode lain atau hubungi admin.`, code: "GATEWAY_METHOD_INACTIVE" }, { status: 502 });
+      return NextResponse.json({ ok: false, error: METHOD_UNAVAILABLE, code: "GATEWAY_METHOD_INACTIVE" }, { status: 502 });
     }
     if (midtransCode === 406) return NextResponse.json({ ok: false, error: "Transaksi duplikat, coba lagi", code: "GATEWAY_DUPLICATE" }, { status: 502 });
     if (midtransCode === 400) return NextResponse.json({ ok: false, error: "Data transaksi ditolak oleh penyedia pembayaran. Periksa nominal atau pilih metode lain.", code: "GATEWAY_VALIDATION" }, { status: 502 });
