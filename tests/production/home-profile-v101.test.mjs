@@ -103,11 +103,18 @@ test('v101 cincin avatar: gradasi berputar hanya saat terverifikasi', () => {
   assert.match(ring, /inset-\[4px\]/);
   assert.match(ring, /<VerifiedBadge/, 'lencana centang memakai seal bersama');
   assert.match(ring, /-bottom-0\.5 -right-0\.5 z-10/, 'lencana di pojok kanan bawah, di atas cincin');
+  assert.match(ring, /badgeShape = "seal"/, 'default avatar tetap memakai seal');
+  assert.match(ring, /color=\{badgeColor\}/);
+  assert.match(ring, /shape=\{badgeShape\}/);
   assert.match(badge, /viewBox="0 0 24 24"/, 'lencana centang digambar sendiri, bukan emoji');
   assert.match(badge, /role="img"/);
   assert.match(badge, /aria-label="Akun terverifikasi"/);
   assert.match(badge, /strokeWidth=\{2\.2\}/);
+  assert.match(badge, /stroke="white"/);
   assert.match(badge, /var\(--success\)/);
+  assert.match(badge, /shape = "seal"/);
+  assert.match(badge, /shape === "circle"/);
+  assert.match(badge, /<circle cx="12" cy="12" r="8\.5" fill=\{color\}/);
   assert.match(css, /@keyframes verified-badge-pop/);
   assert.match(css, /\.verified-badge-pop \{ transform-box: fill-box; transform-origin: center; animation: verified-badge-pop \.2s ease-out both; \}/);
   assert.doesNotMatch(ring, /✎|✅|✔/u);
@@ -116,6 +123,10 @@ test('v101 cincin avatar: gradasi berputar hanya saat terverifikasi', () => {
 
 test('v101 blok profil hero: chip KYC, level, ID, saldo', () => {
   const header = read('src/components/profile/ProfileHeader.tsx');
+  assert.doesNotMatch(header, /<VerifiedBadge/, 'beranda tidak punya centang kedua di samping nama atau chip');
+  assert.match(header, /badgeColor="#1D9BF0"/);
+  assert.match(header, /badgeShape="circle"/);
+  assert.match(header, /<AvatarRing[\s\S]*?status=\{status \?\? "unverified"\}[\s\S]*?badgeColor="#1D9BF0"[\s\S]*?badgeShape="circle"/);
   assert.match(header, /const BALANCE_HIDDEN_KEY = "aidilstore_balance_hidden";/);
   assert.match(header, /window\.localStorage\.getItem\(BALANCE_HIDDEN_KEY\)/);
   assert.match(header, /window\.localStorage\.setItem\(BALANCE_HIDDEN_KEY/);
@@ -126,7 +137,7 @@ test('v101 blok profil hero: chip KYC, level, ID, saldo', () => {
   assert.match(header, /status === "unverified" \?/);
   assert.match(header, /\{KYC_VERIFY_HINT\}/);
   assert.match(header, /<LevelChip transactions=\{transactions\} \/>/);
-  assert.match(header, /<KycChip status=\{status\} tone="hero" \/>/);
+  assert.match(header, /<KycChip status=\{status\} tone="hero" showIcon=\{false\} \/>/);
   assert.match(header, /aria-label="Ganti foto profil"/);
   assert.match(header, /kycStatus=\{status \?\? "unverified"\}/);
 
@@ -137,6 +148,8 @@ test('v101 blok profil hero: chip KYC, level, ID, saldo', () => {
   assert.match(level, /<Icon name=\{icon\} size=\{11\} className="shrink-0" \/>/);
 
   const chip = read('src/components/profile/KycChip.tsx');
+  assert.match(chip, /showIcon = true/, 'halaman lain tetap menampilkan ikon secara default');
+  assert.match(chip, /\{showIcon && \(status === "verified"/);
   assert.match(chip, /status === "unverified" \|\| status === "rejected"/);
   assert.match(chip, /<Link href="\/kyc"/);
 });

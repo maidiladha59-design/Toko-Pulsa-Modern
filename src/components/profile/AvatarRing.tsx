@@ -22,6 +22,8 @@ export default function AvatarRing({
   status = "unverified",
   gap = "surface",
   priority = false,
+  badgeColor,
+  badgeShape = "seal",
   children,
 }: {
   size?: number;
@@ -31,6 +33,8 @@ export default function AvatarRing({
   /** Warna celah 2px: "hero" untuk kartu beranda yang selalu gelap. */
   gap?: "surface" | "hero";
   priority?: boolean;
+  badgeColor?: string;
+  badgeShape?: "seal" | "circle";
   children?: ReactNode;
 }) {
   const settings = useLevelKyc();
@@ -65,7 +69,11 @@ export default function AvatarRing({
       </span>
       {status === "verified" && (
         <span className="pointer-events-none absolute -bottom-0.5 -right-0.5 z-10 flex">
-          <VerifiedBadge size={size >= 56 ? 26 : size >= 40 ? 20 : 16} />
+          <VerifiedBadge
+            size={size >= 56 ? 26 : size >= 40 ? 20 : 16}
+            color={badgeColor}
+            shape={badgeShape}
+          />
         </span>
       )}
       {children}

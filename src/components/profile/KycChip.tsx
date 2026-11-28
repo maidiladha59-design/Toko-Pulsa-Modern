@@ -31,21 +31,23 @@ const TONES: Record<"app" | "hero", Record<KycUiStatus, string>> = {
 export default function KycChip({
   status,
   tone = "app",
+  showIcon = true,
   className = "",
 }: {
   status: KycUiStatus;
   /** "hero" untuk area gelap beranda, "app" untuk kartu tema terang/gelap. */
   tone?: "app" | "hero";
+  showIcon?: boolean;
   className?: string;
 }) {
   const base = `inline-flex min-h-6 max-w-full items-center gap-1 rounded-full border px-2.5 text-[11px] font-semibold leading-4 ${TONES[tone][status]} ${className}`;
   const content = (
     <>
-      {status === "verified" ? (
+      {showIcon && (status === "verified" ? (
         <VerifiedBadge size={16} className="shrink-0" />
       ) : (
         <Icon name={ICONS[status]} size={12} className="shrink-0" />
-      )}
+      ))}
       <span className="min-w-0 break-words">{KYC_UI_LABELS[status]}</span>
     </>
   );
