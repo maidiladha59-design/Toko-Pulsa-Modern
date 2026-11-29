@@ -5,6 +5,8 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { cancelSnapTransaction, createGatewayTransaction, extractGatewayPaymentNumber, getSnapTokenFromRedirectUrl, isGatewayConfigured, GatewayError, GATEWAY_METHODS } from "@/lib/midtrans";
 import { renderQrImage } from "@/lib/qr-image";
 
+const METHOD_UNAVAILABLE = "Metode ini sedang tidak tersedia. Silakan pilih metode lain.";
+
 const bodySchema = z.object({
   items: z.array(z.object({
     product_id: z.string().uuid(),
@@ -34,6 +36,17 @@ export async function POST(request: Request) {
   if (!parsed.success) return NextResponse.json({ message: "Data pembayaran tidak valid." }, { status: 400 });
 
   const { items, idempotency_key, method, targets = {}, voucher_code } = parsed.data;
+  const admin = createAdminClient();
+  const [{ data: methodState, error: methodStateError }, { data: feeState, error: feeStateError }] = await Promise.all([
+    admin.from("topup_payment_methods").select("is_active").eq("provider_method", method).maybeSingle(),
+    admin.from("payment_channel_fees").select("is_active").eq("channel_code", method).maybeSingle(),
+  ]);
+  if (methodStateError || feeStateError) {
+    return NextResponse.json({ message: "Status metode pembayaran belum dapat dimuat. Silakan coba lagi." }, { status: 503 });
+  }
+  if (methodState?.is_active === false || feeState?.is_active === false) {
+    return NextResponse.json({ message: METHOD_UNAVAILABLE, code: "METHOD_UNAVAILABLE" }, { status: 400 });
+  }
 
   const { data: order, error } = await supabase.rpc("create_gateway_order", {
     p_user_id: user.id,
@@ -45,16 +58,33 @@ export async function POST(request: Request) {
 
   if (error || !order) {
     const m = error?.message || "";
+    if (m.includes("METHOD_UNAVAILABLE")) return NextResponse.json({ message: METHOD_UNAVAILABLE, code: "METHOD_UNAVAILABLE" }, { status: 400 });
     if (m.includes("PRODUCT_NOT_FOUND")) return NextResponse.json({ message: "Produk tidak ditemukan atau sudah tidak tersedia." }, { status: 404 });
     if (m.includes("INVALID_ITEM") || m.includes("INVALID_QUANTITY") || m.includes("INVALID_ITEMS")) return NextResponse.json({ message: "Data produk atau jumlah tidak valid." }, { status: 400 });
     if (m.includes("ORDER_ALREADY_PAID")) return NextResponse.json({ message: "Pesanan ini sudah dibayar." }, { status: 409 });
-    if (process.env.NODE_ENV !== "production") console.error("GATEWAY ORDER ERROR:", error);
+    if (m.includes("IDEMPOTENCY_KEY_CONFLICT") || m.includes("IDEMPOTENCY_KEY_REUSED")) return NextResponse.json({ message: "Kunci pembayaran sudah digunakan untuk transaksi lain." }, { status: 409 });
+    if (process.env.NODE_ENV !== "production") console.error("GATEWAY ORDER ERROR:", JSON.stringify({ code: error?.code || "UNKNOWN" }));
     return NextResponse.json({ message: "Gagal membuat pesanan pembayaran. Silakan coba lagi." }, { status: 500 });
   }
 
-  const o = order as { order_id: string; order_number: string; total_amount: number; gateway_method?: string; payment_number?: string | null; expired_at?: string | null; };
-  const admin = createAdminClient();
-
+  const { order_id } = order as { order_id: string; order_number: string; total_amount: number };
+  const { data: ownedOrder, error: ownerError } = await admin
+    .from("orders")
+    .select("id,order_number,total_amount,status,payment_method,gateway_method")
+    .eq("id", order_id)
+    .eq("user_id", user.id)
+    .maybeSingle();
+  if (ownerError || !ownedOrder) {
+    return NextResponse.json({ message: "Pesanan pembayaran tidak ditemukan." }, { status: 404 });
+  }
+  if (ownedOrder.status !== "PENDING") {
+    return NextResponse.json({ message: "Pesanan ini sudah tidak menunggu pembayaran." }, { status: 409 });
+  }
+  const o = {
+    order_id: ownedOrder.id,
+    order_number: ownedOrder.order_number,
+    total_amount: Number(ownedOrder.total_amount),
+  };
 
   // Simpan target PPOB sebelum pembayaran agar transaksi yang sudah dibayar
   // tidak pernah dikirim ke provider tanpa nomor tujuan.
@@ -87,7 +117,8 @@ export async function POST(request: Request) {
     const { error: voucherError } = await supabase.rpc("apply_voucher_to_pending_order", { p_order_id: o.order_id, p_code: voucher_code });
     if (voucherError) {
       await admin.from("orders").update({ status: "FAILED", updated_at: new Date().toISOString() }).eq("id", o.order_id).eq("status", "PENDING");
-      return NextResponse.json({ message: voucherError.message.replaceAll("_", " ") }, { status: 400 });
+      console.error("[checkout/gateway] voucher ditolak", JSON.stringify({ order_id: o.order_id, code: voucherError.code || "VOUCHER_REJECTED" }));
+      return NextResponse.json({ message: "Voucher tidak dapat digunakan untuk pesanan ini." }, { status: 400 });
     }
   }
 

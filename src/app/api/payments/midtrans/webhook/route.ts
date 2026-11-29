@@ -35,7 +35,7 @@ function normalizedStatus(status: unknown) {
 }
 
 export async function POST(request: Request) {
-  if (!isGatewayConfigured()) return NextResponse.json({ ok: true });
+  if (!isGatewayConfigured()) return NextResponse.json({ ok: false }, { status: 503 });
 
   const rawBody = await request.text();
   if (!verifyGatewayWebhookSignature(rawBody)) {
@@ -199,24 +199,30 @@ export async function POST(request: Request) {
         }
       } else if (order) {
         if (detail.txn_id && detail.txn_id !== order.gateway_txn_id) {
-          const recovering = order.status === "FAILED" && !order.paid_at;
+          const recovering = ["FAILED", "CANCELLED"].includes(order.status) && !order.paid_at;
           const { error: saveError } = await admin.from("orders").update({
             gateway_txn_id: detail.txn_id,
             ...(recovering ? { status: "PENDING" } : {}),
             updated_at: new Date().toISOString(),
-          }).eq("id", order.id).eq("status", recovering ? "FAILED" : "PENDING");
+          }).eq("id", order.id).in("status", recovering ? ["FAILED", "CANCELLED"] : ["PENDING"]);
           if (saveError) throw saveError;
         }
 
         if (detailStatus === "completed" && String(detail.fraud_status || "").toLowerCase() !== "deny" &&
             String(detail.fraud_status || "").toLowerCase() !== "challenge") {
-          if (order.status === "FAILED" && !order.paid_at) {
+          if (["FAILED", "CANCELLED"].includes(order.status) && !order.paid_at) {
             const { error: recoverError } = await admin.from("orders").update({ status: "PENDING", updated_at: new Date().toISOString() })
-              .eq("id", order.id).eq("status", "FAILED").is("paid_at", null);
+              .eq("id", order.id).in("status", ["FAILED", "CANCELLED"]).is("paid_at", null);
             if (recoverError) throw recoverError;
           }
           const { error: confirmError } = await admin.rpc("confirm_gateway_payment", { p_order_id: order.id });
           if (confirmError) throw confirmError;
+          const { data: confirmedOrder, error: confirmedOrderError } = await admin.from("orders")
+            .select("status,paid_at").eq("id", order.id).maybeSingle();
+          if (confirmedOrderError) throw confirmedOrderError;
+          if (!confirmedOrder?.paid_at || !["PROCESSING", "COMPLETED"].includes(String(confirmedOrder.status))) {
+            throw Object.assign(new Error("ORDER_NOT_CONFIRMED"), { code: "ORDER_NOT_CONFIRMED" });
+          }
           try {
             const { data: ready } = await admin.from("ppob_transactions").select("id")
               .eq("order_id", order.id).neq("customer_no", "pending-target").limit(1);

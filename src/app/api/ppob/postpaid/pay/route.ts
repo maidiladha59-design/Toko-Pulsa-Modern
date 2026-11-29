@@ -17,6 +17,7 @@ const schema = z.object({
 });
 
 const allowedGateway = new Set<string>(GATEWAY_METHODS);
+const METHOD_UNAVAILABLE = 'Metode ini sedang tidak tersedia. Silakan pilih metode lain.';
 
 export async function POST(request: Request) {
   const supabase = createClient();
@@ -66,6 +67,16 @@ export async function POST(request: Request) {
     return NextResponse.json({ order_id: orderId, amount: inquiry.quote_amount, payment_method: 'WALLET', status: 'PROCESSING' }, { status: 201 });
   }
 
+  const [{ data: methodState, error: methodStateError }, { data: feeState, error: feeStateError }] = await Promise.all([
+    admin.from('topup_payment_methods').select('is_active').eq('provider_method', gatewayMethod).maybeSingle(),
+    admin.from('payment_channel_fees').select('is_active').eq('channel_code', gatewayMethod).maybeSingle(),
+  ]);
+  if (methodStateError || feeStateError) {
+    return NextResponse.json({ message: 'Status metode pembayaran belum dapat dimuat. Silakan coba lagi.' }, { status: 503 });
+  }
+  if (methodState?.is_active === false || feeState?.is_active === false) {
+    return NextResponse.json({ message: METHOD_UNAVAILABLE, code: 'METHOD_UNAVAILABLE' }, { status: 400 });
+  }
   if (!isGatewayConfigured()) return NextResponse.json({ message: 'Pembayaran otomatis belum dikonfigurasi.' }, { status: 503 });
 
   const { data: order, error } = await supabase.rpc('create_ppob_postpaid_gateway_order', {
@@ -77,12 +88,20 @@ export async function POST(request: Request) {
   }).single();
   if (error || !order) {
     const m = error?.message || '';
+    if (m.includes('METHOD_UNAVAILABLE')) return NextResponse.json({ message: METHOD_UNAVAILABLE, code: 'METHOD_UNAVAILABLE' }, { status: 400 });
+    if (m.includes('IDEMPOTENCY_KEY_CONFLICT') || m.includes('IDEMPOTENCY_KEY_REUSED')) return NextResponse.json({ message: 'Kunci pembayaran sudah digunakan untuk transaksi lain.' }, { status: 409 });
     if (m.includes('INQUIRY_EXPIRED')) return NextResponse.json({ message: 'Inquiry sudah kedaluwarsa.' }, { status: 410 });
     if (m.includes('INQUIRY_NOT_FOUND')) return NextResponse.json({ message: 'Inquiry tidak ditemukan.' }, { status: 404 });
     return NextResponse.json({ message: 'Gagal membuat order pascabayar.' }, { status: 500 });
   }
 
   const o = order as { order_id: string; order_number: string; total_amount: number };
+  const { data: ownedOrder, error: ownerError } = await admin.from('orders')
+    .select('id,order_number,total_amount,status').eq('id', o.order_id).eq('user_id', user.id).maybeSingle();
+  if (ownerError || !ownedOrder) return NextResponse.json({ message: 'Pesanan pembayaran tidak ditemukan.' }, { status: 404 });
+  if (ownedOrder.status !== 'PENDING') return NextResponse.json({ message: 'Pesanan ini sudah tidak menunggu pembayaran.' }, { status: 409 });
+  o.order_number = ownedOrder.order_number;
+  o.total_amount = Number(ownedOrder.total_amount);
   const { data: existing } = await admin.from('orders').select('payment_number,qris_payload,qris_expired_at,gateway_snap_redirect_url,payment_method,status,total_amount').eq('id', o.order_id).single();
   if (existing?.gateway_snap_redirect_url && existing.status === 'PENDING') {
     return NextResponse.json({ order_id:o.order_id, order_number:o.order_number, amount:existing.total_amount, payment_method:existing.payment_method, gateway_method:gatewayMethod, payment_number:null, redirect_url:existing.gateway_snap_redirect_url, expired_at:existing.qris_expired_at, qris_image:null }, { status:201 });

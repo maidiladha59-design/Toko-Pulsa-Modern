@@ -5,6 +5,8 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { cancelSnapTransaction, createGatewayTransaction, extractGatewayPaymentNumber, getSnapTokenFromRedirectUrl, isGatewayConfigured, GatewayError } from "@/lib/midtrans";
 import { renderQrImage } from "@/lib/qr-image";
 
+const METHOD_UNAVAILABLE = "Metode ini sedang tidak tersedia. Silakan pilih metode lain.";
+
 const bodySchema = z.object({
   items: z.array(z.object({ product_id: z.string().uuid(), quantity: z.number().int().positive() })).min(1),
   idempotency_key: z.string().min(10),
@@ -30,6 +32,17 @@ export async function POST(request: Request) {
     return NextResponse.json({ message: "Data checkout tidak valid." }, { status: 400 });
   }
   const { items, idempotency_key, targets = {}, voucher_code } = parsed.data;
+  const admin = createAdminClient();
+  const [{ data: methodState, error: methodStateError }, { data: feeState, error: feeStateError }] = await Promise.all([
+    admin.from("topup_payment_methods").select("is_active").eq("provider_method", "qris").maybeSingle(),
+    admin.from("payment_channel_fees").select("is_active").eq("channel_code", "qris").maybeSingle(),
+  ]);
+  if (methodStateError || feeStateError) {
+    return NextResponse.json({ message: "Status metode pembayaran belum dapat dimuat. Silakan coba lagi." }, { status: 503 });
+  }
+  if (methodState?.is_active === false || feeState?.is_active === false) {
+    return NextResponse.json({ message: METHOD_UNAVAILABLE, code: "METHOD_UNAVAILABLE" }, { status: 400 });
+  }
 
   const { data: order, error } = await supabase
     .rpc("create_qris_order", { p_user_id: user.id, p_items: items, p_idempotency_key: idempotency_key })
@@ -37,18 +50,28 @@ export async function POST(request: Request) {
 
   if (error || !order) {
     const m = error?.message || "";
+    if (m.includes("METHOD_UNAVAILABLE")) return NextResponse.json({ message: METHOD_UNAVAILABLE, code: "METHOD_UNAVAILABLE" }, { status: 400 });
     if (m.includes("PRODUCT_NOT_FOUND")) return NextResponse.json({ message: "Produk tidak ditemukan atau sudah tidak tersedia." }, { status: 404 });
     if (m.includes("INVALID_ITEM") || m.includes("INVALID_QUANTITY") || m.includes("INVALID_ITEMS")) return NextResponse.json({ message: "Data produk atau jumlah tidak valid." }, { status: 400 });
-    if (process.env.NODE_ENV !== "production") return NextResponse.json({ message: `Gagal membuat order: ${m}` }, { status: 500 });
+    if (m.includes("ORDER_ALREADY_PAID")) return NextResponse.json({ message: "Pesanan ini sudah diproses." }, { status: 409 });
+    if (m.includes("IDEMPOTENCY_KEY_CONFLICT") || m.includes("IDEMPOTENCY_KEY_REUSED")) return NextResponse.json({ message: "Kunci pembayaran sudah digunakan untuk transaksi lain." }, { status: 409 });
+    if (process.env.NODE_ENV !== "production") console.error("QRIS ORDER ERROR:", JSON.stringify({ code: error?.code || "UNKNOWN" }));
     return NextResponse.json({ message: "Gagal membuat order. Silakan coba lagi." }, { status: 500 });
   }
 
-  const { order_id, order_number, total_amount } = order as { order_id: string; order_number: string; total_amount: number };
-
-  // Kalau order ini sudah pernah dibuat transaksi Midtrans-nya (retry/double click),
-  // pakai payload yang sudah ada supaya tidak membuat transaksi duplikat.
-  const admin = createAdminClient();
-
+  const { order_id, order_number } = order as { order_id: string; order_number: string; total_amount: number };
+  const { data: ownedOrder, error: ownerError } = await admin
+    .from("orders")
+    .select("id,status,total_amount")
+    .eq("id", order_id)
+    .eq("user_id", user.id)
+    .maybeSingle();
+  if (ownerError || !ownedOrder) {
+    return NextResponse.json({ message: "Pesanan pembayaran tidak ditemukan." }, { status: 404 });
+  }
+  if (ownedOrder.status !== "PENDING") {
+    return NextResponse.json({ message: "Pesanan ini sudah tidak menunggu pembayaran." }, { status: 409 });
+  }
 
   // PPOB target data must be captured before any payment can be considered ready
   // for fulfillment. This prevents a paid order from being sent to a supplier
@@ -97,12 +120,13 @@ export async function POST(request: Request) {
     const { error: voucherError } = await supabase.rpc("apply_voucher_to_pending_order", { p_order_id: order_id, p_code: voucher_code });
     if (voucherError) {
       await admin.from("orders").update({ status: "FAILED", updated_at: new Date().toISOString() }).eq("id", order_id).eq("status", "PENDING");
-      return NextResponse.json({ message: voucherError.message.replaceAll("_", " ") }, { status: 400 });
+      console.error("[checkout/qris] voucher ditolak", JSON.stringify({ order_id, code: voucherError.code || "VOUCHER_REJECTED" }));
+      return NextResponse.json({ message: "Voucher tidak dapat digunakan untuk pesanan ini." }, { status: 400 });
     }
   }
 
   const { data: existingOrder } = await admin.from("orders").select("qris_payload, qris_expired_at, gateway_snap_redirect_url, status, total_amount").eq("id", order_id).single();
-  const payableAmount = Number(existingOrder?.total_amount ?? total_amount);
+  const payableAmount = Number(existingOrder?.total_amount ?? ownedOrder.total_amount);
 
   if (existingOrder?.gateway_snap_redirect_url && existingOrder.status === "PENDING") {
     return NextResponse.json({ order_id, order_number, amount: payableAmount, payment_method: "QRIS", gateway_method: "qris", payment_number: null, redirect_url: existingOrder.gateway_snap_redirect_url, qris_image: null, expired_at: existingOrder.qris_expired_at }, { status: 201 });

@@ -125,6 +125,11 @@ export async function POST(request: Request) {
   let orderId: string | null = null;
   let topupId: string | null = null;
   let snapRedirectUrl: string | null = null;
+  let snapPaymentNumber: string | null = null;
+  let snapFee: number | null = null;
+  let snapTotalPayment: number | null = null;
+  let snapTxnId: string | null = null;
+  let effectiveExpiry: string | null = null;
   let chargeMethod: GatewayMethod | null = null;
   try {
     const { data: { user } } = await supabase.auth.getUser();
@@ -274,9 +279,13 @@ export async function POST(request: Request) {
     const payment = await createGatewayTransaction(providerOrderId, paymentAmount, method, { expiryMinutes: deadlineMinutes, itemDetails });
     const paymentNumber = extractGatewayPaymentNumber(payment);
     snapRedirectUrl = payment.redirect_url || null;
+    snapPaymentNumber = paymentNumber || null;
+    snapFee = payment.fee ?? 0;
+    snapTotalPayment = payment.total_payment ?? paymentAmount;
+    snapTxnId = payment.txn_id || null;
     const providerExpiry = new Date(payment.expired_at).getTime();
     const adminExpiry = Date.now() + deadlineMinutes * 60 * 1000;
-    const effectiveExpiry = new Date(Math.min(providerExpiry, adminExpiry)).toISOString();
+    effectiveExpiry = new Date(Math.min(providerExpiry, adminExpiry)).toISOString();
 
     step = "update_topup";
     const updatePayload: Record<string, unknown> = {
@@ -309,10 +318,16 @@ export async function POST(request: Request) {
           }));
           const { data: resumeRow } = await admin.from("topups").select("*").eq("id", topupId).maybeSingle();
           if (resumeRow && ["PENDING", "VERIFYING"].includes(String(resumeRow.status))) {
-            const { error: redirectError } = await admin.from("topups").update({
+            const resumePayload: Record<string, unknown> = {
+              payment_number: snapPaymentNumber,
               gateway_snap_redirect_url: snapRedirectUrl,
+              gateway_fee: snapFee,
+              gateway_total_payment: snapTotalPayment,
+              expires_at: effectiveExpiry,
               updated_at: new Date().toISOString(),
-            }).eq("id", topupId).in("status", ["PENDING", "VERIFYING"]);
+            };
+            if (snapTxnId) resumePayload.provider_txn_id = snapTxnId;
+            const { error: redirectError } = await admin.from("topups").update(resumePayload).eq("id", topupId).in("status", ["PENDING", "VERIFYING"]);
             if (!redirectError) {
               const { data: saved } = await admin.from("topups").select("*").eq("id", topupId).maybeSingle();
               if (saved) return NextResponse.json(topupResponse(saved), { status: 201 });

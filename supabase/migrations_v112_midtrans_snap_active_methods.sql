@@ -69,8 +69,7 @@ create or replace function public.validate_gateway_payment_method(
 )
 returns void
 language plpgsql
-immutable
-set search_path = public
+security definer set search_path = public
 as $$
 begin
   if p_gateway_method not in (
@@ -78,6 +77,16 @@ begin
     'mandiri_bill', 'permata_va', 'gopay', 'qris'
   ) then
     raise exception 'INVALID_GATEWAY_METHOD';
+  end if;
+
+  if exists (
+    select 1 from public.topup_payment_methods
+    where provider_method = p_gateway_method and is_active = false
+  ) or exists (
+    select 1 from public.payment_channel_fees
+    where channel_code = p_gateway_method and is_active = false
+  ) then
+    raise exception 'METHOD_UNAVAILABLE';
   end if;
 
   if p_gateway_method in ('gopay', 'qris') and p_payment_method <> 'QRIS' then
@@ -94,6 +103,92 @@ $$;
 
 revoke all on function public.validate_gateway_payment_method(text, text) from public, anon, authenticated;
 grant execute on function public.validate_gateway_payment_method(text, text) to authenticated, service_role;
+
+create or replace function public.create_qris_order(
+  p_user_id uuid,
+  p_items jsonb,
+  p_idempotency_key text
+)
+returns table (order_id uuid, order_number text, total_amount bigint)
+language plpgsql
+security definer set search_path = public, extensions
+as $$
+declare
+  v_order_id uuid;
+  v_order_number text;
+  v_item jsonb;
+  v_product products%rowtype;
+  v_total bigint := 0;
+  v_subtotal bigint;
+  v_existing orders%rowtype;
+begin
+  if auth.uid() is null then raise exception 'UNAUTHENTICATED'; end if;
+  if p_user_id <> auth.uid() then raise exception 'USER_ID_MISMATCH'; end if;
+  perform public.assert_account_active(p_user_id);
+  perform public.validate_gateway_payment_method('qris', 'QRIS');
+  if jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) < 1 then
+    raise exception 'INVALID_ITEMS';
+  end if;
+
+  select * into v_existing from orders where idempotency_key = p_idempotency_key;
+  if found then
+    if v_existing.user_id <> p_user_id then raise exception 'IDEMPOTENCY_KEY_CONFLICT'; end if;
+    if v_existing.payment_method <> 'QRIS' or coalesce(v_existing.gateway_method, 'qris') <> 'qris' then
+      raise exception 'IDEMPOTENCY_KEY_REUSED';
+    end if;
+    return query select v_existing.id, v_existing.order_number, v_existing.total_amount;
+    return;
+  end if;
+
+  v_order_number := 'INV-' || to_char(now(), 'YYYYMMDD') || '-' ||
+    substr(replace(extensions.uuid_generate_v4()::text, '-', ''), 1, 8);
+
+  insert into orders (
+    order_number, user_id, total_amount, status, idempotency_key,
+    payment_method, gateway_reference, gateway_method
+  )
+  values (
+    v_order_number, p_user_id, 0, 'PENDING', p_idempotency_key,
+    'QRIS', v_order_number, 'qris'
+  )
+  returning id into v_order_id;
+
+  for v_item in select * from jsonb_array_elements(p_items)
+  loop
+    if not (v_item ? 'product_id') or not (v_item ? 'quantity') then
+      raise exception 'INVALID_ITEM';
+    end if;
+    if (v_item->>'quantity') !~ '^[1-9][0-9]*$' then
+      raise exception 'INVALID_QUANTITY';
+    end if;
+
+    select * into v_product
+      from products
+      where id = (v_item->>'product_id')::uuid and is_active = true
+      for update;
+    if not found then raise exception 'PRODUCT_NOT_FOUND'; end if;
+
+    v_subtotal := v_product.price * (v_item->>'quantity')::int;
+    v_total := v_total + v_subtotal;
+
+    insert into order_items (
+      order_id, product_id, product_name, unit_price, quantity, subtotal
+    )
+    values (
+      v_order_id, v_product.id, v_product.name, v_product.price,
+      (v_item->>'quantity')::int, v_subtotal
+    );
+  end loop;
+
+  update orders set total_amount = v_total, updated_at = now()
+  where id = v_order_id;
+
+  return query select v_order_id, v_order_number, v_total;
+end;
+$$;
+
+revoke all on function public.create_qris_order(uuid, jsonb, text) from public, anon, authenticated;
+grant execute on function public.create_qris_order(uuid, jsonb, text) to authenticated, service_role;
 
 create or replace function public.create_gateway_order(
   p_user_id uuid,
@@ -125,6 +220,10 @@ begin
 
   select * into v_existing from orders where idempotency_key = p_idempotency_key;
   if found then
+    if v_existing.user_id <> p_user_id then raise exception 'IDEMPOTENCY_KEY_CONFLICT'; end if;
+    if v_existing.payment_method <> p_payment_method or v_existing.gateway_method <> p_gateway_method then
+      raise exception 'IDEMPOTENCY_KEY_REUSED';
+    end if;
     if v_existing.payment_method in ('QRIS', 'BANK_VA') then
       return query select v_existing.id, v_existing.order_number, v_existing.total_amount;
       return;
@@ -190,6 +289,7 @@ declare
   v_order_number text;
   v_item_id uuid;
   v_ref text;
+  v_existing orders%rowtype;
 begin
   if auth.uid() is null then raise exception 'UNAUTHENTICATED'; end if;
   if p_user_id <> auth.uid() then raise exception 'USER_ID_MISMATCH'; end if;
@@ -203,13 +303,21 @@ begin
     raise exception 'INQUIRY_EXPIRED';
   end if;
   if v_i.order_id is not null then
-    return query select o.id, o.order_number, o.total_amount from orders o where o.id = v_i.order_id;
+    return query select o.id, o.order_number, o.total_amount
+      from orders o where o.id = v_i.order_id and o.user_id = p_user_id;
+    if not found then raise exception 'INQUIRY_NOT_FOUND'; end if;
     return;
   end if;
 
-  select o.id, o.order_number, o.total_amount into v_order_id, v_order_number, v_i.quote_amount
-  from orders o where o.idempotency_key = p_idempotency_key;
-  if found then return query select v_order_id, v_order_number, v_i.quote_amount; return; end if;
+  select * into v_existing from orders where idempotency_key = p_idempotency_key;
+  if found then
+    if v_existing.user_id <> p_user_id then raise exception 'IDEMPOTENCY_KEY_CONFLICT'; end if;
+    if v_existing.payment_method <> p_payment_method or v_existing.gateway_method <> p_gateway_method then
+      raise exception 'IDEMPOTENCY_KEY_REUSED';
+    end if;
+    return query select v_existing.id, v_existing.order_number, v_existing.total_amount;
+    return;
+  end if;
   if not exists(select 1 from products where id = v_i.product_id and is_active = true) then
     raise exception 'PRODUCT_NOT_FOUND';
   end if;

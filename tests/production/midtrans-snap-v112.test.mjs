@@ -192,7 +192,7 @@ test('webhook memulihkan settlement terlambat tetapi refund wajib tinjauan manua
   const source = read(webhook);
   assert.match(source, /!ACTIVE_STATUSES\.includes\(String\(topup\.status\)\) && !topup\.paid_at/);
   assert.match(source, /\.in\("status", \["EXPIRED", "CANCELLED", "REJECTED"\]\)/);
-  assert.match(source, /order\.status === "FAILED" && !order\.paid_at/);
+  assert.match(source, /\["FAILED", "CANCELLED"\]\.includes\(order\.status\) && !order\.paid_at/);
   assert.match(source, /markIgnored\("REFUND_REQUIRES_REVIEW"\)/);
   assert.equal((source.match(/REFUND_REQUIRES_REVIEW/g) || []).length, 2);
 });
@@ -225,9 +225,72 @@ test('status, pembatalan, dan rekonsiliasi memakai fallback order ID serta valid
 
 test('rekonsiliasi tidak meng-expire Top Up yang mungkin sudah dibayar', () => {
   const source = read('src/app/api/reconciliation/cron/route.ts');
-  assert.match(source, /activeStatuses\.includes\(topup\.status\) && topup\.expires_at[\s\S]{0,200}\(!provider \|\| provider\.status === 'pending'\)/);
-  assert.match(source, /provider\.order_id/);
-  assert.match(source, /provider\.amount/);
+  assert.match(source, /provider\.status === 'pending' && activeStatuses\.includes\(topup\.status\) && topup\.expires_at/);
+  assert.doesNotMatch(source, /!provider \|\| provider\.status === 'pending'/);
+  assert.match(source, /provider\.order_id === topup\.provider_order_id/);
+  assert.match(source, /providerAmount === internalAmount/);
+});
+
+test('SQL menonaktifkan channel dari kedua tabel admin dan mengikat idempotensi ke pemilik serta metode', () => {
+  const sql = read(migration);
+  assert.match(sql, /topup_payment_methods[\s\S]{0,240}is_active = false/);
+  assert.match(sql, /payment_channel_fees[\s\S]{0,240}is_active = false/);
+  assert.match(sql, /v_existing\.user_id <> p_user_id then raise exception 'IDEMPOTENCY_KEY_CONFLICT'/);
+  assert.match(sql, /v_existing\.payment_method <> 'QRIS' or coalesce\(v_existing\.gateway_method, 'qris'\) <> 'qris'/);
+  assert.match(sql, /v_existing\.payment_method <> p_payment_method or v_existing\.gateway_method <> p_gateway_method/);
+});
+
+test('checkout memeriksa kedua status admin dan kepemilikan order sebelum akses service role', () => {
+  for (const route of ['checkout/gateway', 'checkout/qris', 'ppob/postpaid/pay']) {
+    const source = read(`src/app/api/${route}/route.ts`);
+    assert.match(source, /topup_payment_methods/, `${route} status metode`);
+    assert.match(source, /payment_channel_fees/, `${route} status biaya`);
+    assert.match(source, /methodState\?\.is_active === false \|\| feeState\?\.is_active === false/, `${route} menonaktifkan channel`);
+    assert.match(source, /ownedOrder/, `${route} verifikasi pemilik`);
+    assert.match(source, /\.eq\(['"]user_id['"], user\.id\)/, `${route} owner binding`);
+    assert.match(source, /ownedOrder\.status (?:!==|===) ['"]PENDING['"]/, `${route} status pending`);
+  }
+});
+
+test('webhook menolak environment belum siap dan memulihkan order CANCELLED hanya setelah konfirmasi berbayar', () => {
+  const source = read(webhook);
+  assert.match(source, /if \(!isGatewayConfigured\(\)\) return NextResponse\.json\(\{ ok: false \}, \{ status: 503 \}\);/);
+  assert.match(source, /const recovering = \["FAILED", "CANCELLED"\]\.includes\(order\.status\) && !order\.paid_at/);
+  assert.match(source, /ORDER_NOT_CONFIRMED/);
+  const guardIndex = source.indexOf('ORDER_NOT_CONFIRMED');
+  const fulfillmentIndex = source.indexOf('fulfillPpobOrder(order.id)');
+  assert.ok(guardIndex >= 0 && fulfillmentIndex > guardIndex, 'fulfillment harus setelah guard paid_at');
+});
+
+test('status polling tidak mengakhiri pembayaran saat Core API error atau belum terverifikasi', () => {
+  const source = read('src/app/api/orders/[id]/status/route.ts');
+  assert.match(source, /if \(!isGatewayConfigured\(\) \|\| !lookupId\) return NextResponse\.json\(\{ status: "PENDING" \}\)/);
+  assert.match(source, /detail\.status === "pending" && order\.qris_expired_at/);
+  assert.match(source, /fraudStatus === "deny" \|\| fraudStatus === "challenge"/);
+  assert.match(source, /refreshed\?\.status \|\| "PENDING"/);
+  assert.match(source, /catch \(error: any\)[\s\S]{0,700}status: "PENDING"/);
+});
+
+test('rekonsiliasi admin dan cron memulihkan settlement hanya lewat RPC ledger existing', () => {
+  for (const route of ['reconciliation/cron', 'admin/reconciliation/run']) {
+    const source = read(`src/app/api/${route}/route.ts`);
+    assert.match(source, /recoverableTopupStatuses = \[["']EXPIRED["'], ["']CANCELLED["'], ["']REJECTED["']\]/);
+    assert.match(source, /provider\.txn_id[\s\S]{0,300}provider\.order_id[\s\S]{0,300}providerAmount === internalAmount/);
+    assert.match(source, /fraudStatus === ["']deny["'] \|\| fraudStatus === ["']challenge["']/);
+    assert.match(source, /rpc\(["']confirm_gateway_topup["']/);
+    assert.match(source, /rpc\(["']confirm_gateway_payment["']/);
+    assert.match(source, /ORDER_NOT_CONFIRMED/);
+    assert.match(source, /internal_status: internalStatus/);
+    assert.doesNotMatch(source, /\.from\(["']wallets["']\)/);
+    assert.doesNotMatch(source, /balance\s*:/i);
+  }
+});
+
+test('fallback Snap Top Up menyimpan metadata resume dan expiry secara lengkap', () => {
+  const source = read('src/app/api/topup/route.ts');
+  assert.match(source, /const resumePayload: Record<string, unknown> = \{[\s\S]{0,500}gateway_snap_redirect_url: snapRedirectUrl[\s\S]{0,500}expires_at: effectiveExpiry/);
+  assert.match(source, /if \(snapTxnId\) resumePayload\.provider_txn_id = snapTxnId;/);
+  assert.match(source, /\.eq\("id", topupId\)\.in\("status", \["PENDING", "VERIFYING"\]\)/);
 });
 
 test('error gateway memakai pesan ramah dan log tersanitasi tanpa kredensial', () => {
