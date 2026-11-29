@@ -41,7 +41,7 @@ const STATUS_LABELS: Record<string, string> = {
   REJECTED: "Ditolak",
   CANCELLED: "Dibatalkan",
   CANCELED: "Dibatalkan",
-  EXPIRED: "Dibatalkan",
+  EXPIRED: "Kedaluwarsa",
   REFUNDED: "Dikembalikan ke saldo",
   // KYC & verifikasi akun
   KTP_SUBMITTED: "Data terkirim",

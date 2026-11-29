@@ -14,12 +14,13 @@ import {
 
 export type TransactionEntry = {
   id: string;
-  kind: "order" | "wallet";
+  kind: "order" | "wallet" | "topup";
   title: string;
   subtitle: string;
   target?: string | null;
   invoice?: string | null;
   amount: number;
+  amountLabel?: string | null;
   status: string;
   date: string;
   href: string;
@@ -56,7 +57,7 @@ function amountClass(amount: number) {
 
 function matchesTab(entry: TransactionEntry, tab: TabValue) {
   if (tab === "ALL") return true;
-  if (tab === "TOPUP") return entry.walletType === "TOPUP";
+  if (tab === "TOPUP") return entry.kind === "topup" || entry.walletType === "TOPUP";
   return transactionStatusKind(entry.status) === tab.toLowerCase();
 }
 
@@ -260,7 +261,7 @@ export default function TransactionCenter({
                           alt={entry.title}
                           className="h-12 w-12 shrink-0 rounded-xl border border-app-border"
                           iconSize={22}
-                          fallbackIcon={entry.icon || (entry.kind === "wallet" ? "wallet" : "bag")}
+                          fallbackIcon={entry.icon || (entry.kind === "wallet" || entry.kind === "topup" ? "wallet" : "bag")}
                         />
                         <div className="min-w-0 flex-1">
                           <div className="flex items-start justify-between gap-2.5">
@@ -272,9 +273,8 @@ export default function TransactionCenter({
                           )}
                           <div className="mt-1.5 flex items-end justify-between gap-3">
                             <p className="text-xs leading-4 text-app-subtle">{formatDate(entry.date)}</p>
-                            <p className={`shrink-0 text-sm font-black tabular-nums ${amountClass(amount)}`}>
-                              {amount > 0 ? "+" : amount < 0 ? "−" : ""}
-                              {formatRupiah(Math.abs(amount))}
+                            <p className={`shrink-0 text-sm font-black tabular-nums ${entry.amountLabel ? "text-app-text" : amountClass(amount)}`}>
+                              {entry.amountLabel || `${amount > 0 ? "+" : amount < 0 ? "−" : ""}${formatRupiah(Math.abs(amount))}`}
                             </p>
                           </div>
                         </div>

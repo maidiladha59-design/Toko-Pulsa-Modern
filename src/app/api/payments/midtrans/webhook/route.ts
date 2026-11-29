@@ -4,6 +4,7 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { getGatewayTransactionDetail, isGatewayConfigured, verifyGatewayWebhookSignature, GATEWAY_PROVIDER, type GatewayError } from "@/lib/midtrans";
 import { fulfillPpobOrder } from "@/lib/ppob/fulfill";
 import { notifyUser } from "@/lib/notification-engine";
+import { applyVerifiedTopupProviderStatus, assertTopupGatewayEnvironment, type TopupLifecycleRecord } from "@/lib/topup-lifecycle";
 
 const ACTIVE_STATUSES = ["PENDING", "VERIFYING"];
 const PAID_STATUSES = ["settlement", "capture"];
@@ -59,7 +60,7 @@ export async function POST(request: Request) {
   try {
     const { data: topupByOrder, error: topupByOrderError } = await admin
       .from("topups")
-      .select("id,user_id,amount,status,provider,provider_order_id,provider_txn_id,payment_method,payment_amount,paid_at")
+      .select("id,user_id,amount,status,provider,provider_order_id,provider_txn_id,payment_method,payment_amount,expires_at,paid_at,gateway_snap_redirect_url")
       .eq("provider_order_id", orderId)
       .eq("provider", GATEWAY_PROVIDER)
       .maybeSingle();
@@ -69,7 +70,7 @@ export async function POST(request: Request) {
     if (!topup) {
       const { data: legacyTopup, error: legacyTopupError } = await admin
         .from("topups")
-        .select("id,user_id,amount,status,provider,provider_order_id,provider_txn_id,payment_method,payment_amount,paid_at")
+        .select("id,user_id,amount,status,provider,provider_order_id,provider_txn_id,payment_method,payment_amount,expires_at,paid_at,gateway_snap_redirect_url")
         .eq("provider_txn_id", transactionId)
         .eq("provider", GATEWAY_PROVIDER)
         .maybeSingle();
@@ -136,6 +137,7 @@ export async function POST(request: Request) {
     };
 
     try {
+      if (topup) assertTopupGatewayEnvironment(topup as TopupLifecycleRecord);
       const detail = await getGatewayTransactionDetail(transactionId);
       const localOrderId = String(topup?.provider_order_id || order?.gateway_reference || order?.order_number || "");
       const expectedAmount = Number(topup ? (topup.payment_amount || topup.amount) : order?.total_amount);
@@ -153,29 +155,12 @@ export async function POST(request: Request) {
       }
 
       if (topup) {
-        if (detail.txn_id && detail.txn_id !== topup.provider_txn_id) {
-          const recovering = !ACTIVE_STATUSES.includes(String(topup.status)) && !topup.paid_at;
-          const { error: saveError } = await admin.from("topups").update({
-            provider_txn_id: detail.txn_id,
-            ...(recovering ? { status: "PENDING" } : {}),
-            updated_at: new Date().toISOString(),
-          }).eq("id", topup.id).in("status", recovering ? ["EXPIRED", "CANCELLED", "REJECTED"] : ACTIVE_STATUSES);
-          if (saveError) throw saveError;
+        if (detailStatus === "refunded") {
+          await markIgnored("REFUND_REQUIRES_REVIEW");
+          return NextResponse.json({ ok: true });
         }
-
-        if (detailStatus === "completed" && String(detail.fraud_status || "").toLowerCase() !== "deny" &&
-            String(detail.fraud_status || "").toLowerCase() !== "challenge") {
-          if (!ACTIVE_STATUSES.includes(String(topup.status)) && !topup.paid_at) {
-            const { error: recoverError } = await admin.from("topups").update({ status: "PENDING", updated_at: new Date().toISOString() })
-              .eq("id", topup.id).in("status", ["EXPIRED", "CANCELLED", "REJECTED"]).is("paid_at", null);
-            if (recoverError) throw recoverError;
-          }
-          const { error: confirmError } = await admin.rpc("confirm_gateway_topup", {
-            p_topup_id: topup.id,
-            p_payment_method: topup.payment_method || "qris",
-            p_completed_at: detail.completed_at || new Date().toISOString(),
-          });
-          if (confirmError) throw confirmError;
+        const transition = await applyVerifiedTopupProviderStatus(admin, topup as TopupLifecycleRecord, detail, "webhook");
+        if (transition.confirmed) {
           try {
             await notifyUser({
               userId: topup.user_id,
@@ -188,14 +173,6 @@ export async function POST(request: Request) {
           } catch (notificationError) {
             logFailure("MIDTRANS topup: notifikasi gagal setelah saldo dikonfirmasi", { topup_id: topup.id }, notificationError);
           }
-        } else if (["expired", "canceled", "failed"].includes(detailStatus) && ACTIVE_STATUSES.includes(String(topup.status))) {
-          const status = detailStatus === "expired" ? "EXPIRED" : detailStatus === "failed" ? "REJECTED" : "CANCELLED";
-          const { error: terminalError } = await admin.from("topups").update({ status, updated_at: new Date().toISOString() })
-            .eq("id", topup.id).in("status", ACTIVE_STATUSES);
-          if (terminalError) throw terminalError;
-        } else if (detailStatus === "refunded") {
-          await markIgnored("REFUND_REQUIRES_REVIEW");
-          return NextResponse.json({ ok: true });
         }
       } else if (order) {
         if (detail.txn_id && detail.txn_id !== order.gateway_txn_id) {

@@ -78,6 +78,20 @@ export function isGatewayConfigured() {
   return Boolean(readConfig().serverKey);
 }
 
+export function getGatewayEnvironment(): "sandbox" | "production" {
+  return readConfig().isProduction ? "production" : "sandbox";
+}
+
+export function isGatewayEnvironmentForRedirectUrl(redirectUrl: string) {
+  try {
+    const hostname = new URL(redirectUrl).hostname.toLowerCase();
+    const environment = getGatewayEnvironment();
+    return environment === "production" ? hostname === "app.midtrans.com" : hostname === "app.sandbox.midtrans.com";
+  } catch {
+    return false;
+  }
+}
+
 // =========================================================
 // Tipe inti (API baru)
 // =========================================================
@@ -89,6 +103,7 @@ export type MidtransSnapRequest = {
   grossAmount: number;
   method: GatewayMethod;
   expiryMinutes?: number;
+  expiresAt?: string;
   itemDetails?: MidtransItemDetail[];
 };
 
@@ -320,6 +335,26 @@ export async function createSnapTransaction(
     enabled_payments: [definition.snap_channel],
     expiry: { unit: "minutes", duration: expiryMinutes },
   };
+  const expiresAt = new Date(String(request.expiresAt || ""));
+  if (Number.isFinite(expiresAt.getTime())) {
+    const orderTime = new Date(expiresAt.getTime() - expiryMinutes * 60 * 1000);
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Jakarta",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(orderTime);
+    const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((item) => item.type === type)?.value || "";
+    body.custom_expiry = {
+      order_time: `${part("year")}-${part("month")}-${part("day")} ${part("hour")}:${part("minute")}:${part("second")} +0700`,
+      expiry_duration: expiryMinutes,
+      unit: "minute",
+    };
+  }
 
   if (request.itemDetails?.length) {
     const items = request.itemDetails
@@ -671,6 +706,7 @@ export type GatewayItemDetail = { id: string; name: string; price: number };
 
 export type CreateGatewayTransactionOptions = {
   expiryMinutes?: number;
+  expiresAt?: string;
   itemDetails?: GatewayItemDetail[];
 };
 
@@ -697,6 +733,7 @@ export async function createGatewayTransaction(
     grossAmount: amount,
     method,
     expiryMinutes: options.expiryMinutes,
+    expiresAt: options.expiresAt,
     itemDetails: options.itemDetails,
   });
   if (!result.success) {
@@ -710,6 +747,10 @@ export async function createGatewayTransaction(
   const grossAmount = Math.round(Number(amount));
   const snapToken = String(result.data.token || "").trim();
   const redirectUrl = String(result.data.redirect_url || "").trim();
+  const requestedExpiry = new Date(String(options.expiresAt || ""));
+  const expiredAt = Number.isFinite(requestedExpiry.getTime())
+    ? requestedExpiry
+    : new Date(Date.now() + resolveExpiryMinutes(definition.snap_channel, options.expiryMinutes) * 60 * 1000);
   return {
     txn_id: "",
     order_id: orderId,
@@ -719,7 +760,7 @@ export async function createGatewayTransaction(
     payment_method: method,
     snap_token: snapToken,
     redirect_url: redirectUrl,
-    expired_at: new Date(Date.now() + resolveExpiryMinutes(definition.snap_channel, options.expiryMinutes) * 60 * 1000).toISOString(),
+    expired_at: expiredAt.toISOString(),
     status: "pending",
     completed_at: null,
   };

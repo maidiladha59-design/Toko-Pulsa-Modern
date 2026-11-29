@@ -3,7 +3,8 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { cancelSnapTransaction, createGatewayTransaction, extractGatewayPaymentNumber, getGatewayTransactionDetail, getSnapTokenFromRedirectUrl, isGatewayConfigured, GatewayError, GATEWAY_PROVIDER, GATEWAY_METHODS, type GatewayMethod } from "@/lib/midtrans";
+import { cancelSnapTransaction, createGatewayTransaction, extractGatewayPaymentNumber, getSnapTokenFromRedirectUrl, isGatewayConfigured, GatewayError, GATEWAY_PROVIDER, GATEWAY_METHODS, type GatewayMethod } from "@/lib/midtrans";
+import { logTopupGatewayError, syncTopupWithProvider } from "@/lib/topup-lifecycle";
 import { getActivePaymentMethod } from "@/lib/payment-methods";
 import { calculateTopupFee, FEE_FORMULA_VERSION, toChannelFeeInput, type FeeBreakdown } from "@/lib/topup-fee";
 import { checkKycLimit } from "@/lib/kyc-limits-server";
@@ -17,7 +18,7 @@ type FeeConfig = { enabled: boolean; fee_type: "FIXED" | "PERCENTAGE"; fee_value
 async function getDeadlineMinutes(admin: ReturnType<typeof createAdminClient>) {
   const { data } = await admin.from("topup_fee_settings").select("deadline_minutes").eq("id", 1).maybeSingle();
   const value = Number(data?.deadline_minutes || 30);
-  return Math.min(1440, Math.max(5, Number.isFinite(value) ? value : 30));
+  return Math.min(1440, Math.max(5, Math.round(Number.isFinite(value) ? value : 30)));
 }
 function calculateFee(amount: number, cfg: FeeConfig) {
   if (!cfg.enabled || cfg.fee_value <= 0) return 0;
@@ -73,6 +74,7 @@ function topupResponse(row: Record<string, any>) {
     total_payment: row.gateway_total_payment,
     expired_at: row.expires_at,
     fee_snapshot: fees.fee_snapshot,
+    server_time: new Date().toISOString(),
   };
 }
 
@@ -165,29 +167,21 @@ export async function POST(request: Request) {
     const deadlineMinutes = await getDeadlineMinutes(admin);
     // Expire stale unpaid top-up before enforcing the one-active-top-up rule.
     step = "check_active_topup";
-    const { data: activeTopup } = await admin.from("topups").select("id,status,expires_at,amount,payment_amount,payment_method,payment_number,gateway_snap_redirect_url,provider_order_id,provider_txn_id,admin_fee,gateway_fee,gateway_total_payment,idempotency_key,fee_snapshot").eq("user_id", user.id).in("status", ["PENDING","VERIFYING"]).order("created_at", { ascending: false }).limit(1).maybeSingle();
+    const { data: activeTopup } = await admin.from("topups").select("id,user_id,status,provider,expires_at,amount,payment_amount,payment_method,payment_number,gateway_snap_redirect_url,provider_order_id,provider_txn_id,paid_at,admin_fee,gateway_fee,gateway_total_payment,idempotency_key,fee_snapshot").eq("user_id", user.id).in("status", ["PENDING","VERIFYING"]).order("created_at", { ascending: false }).limit(1).maybeSingle();
+    if (activeTopup?.provider_order_id && activeTopup.idempotency_key === idempotency_key) {
+      return NextResponse.json(topupResponse(activeTopup), { status: 200 });
+    }
     if (activeTopup?.expires_at && new Date(activeTopup.expires_at).getTime() <= Date.now()) {
-      const lookupId = activeTopup.provider_txn_id || activeTopup.provider_order_id;
-      let canExpire = false;
-      if (lookupId) {
-        try {
-          const detail = await getGatewayTransactionDetail(lookupId);
-          const expectedAmount = Number(activeTopup.payment_amount || activeTopup.amount);
-          canExpire = detail.order_id === activeTopup.provider_order_id &&
-            Number(detail.amount) === expectedAmount && detail.status !== "completed";
-        } catch (statusError) {
-          console.error("[topup] status kedaluwarsa belum dapat diverifikasi", JSON.stringify({
-            order_id: activeTopup.provider_order_id,
-            code: statusError instanceof GatewayError ? statusError.code : "STATUS_CHECK_FAILED",
-          }));
+      try {
+        const transition = await syncTopupWithProvider(admin, activeTopup, { expireIfDue: true, source: "topup-create" });
+        if (["PENDING", "VERIFYING"].includes(transition.status)) {
+          return NextResponse.json({ ok: false, error: "Masih ada Top Up yang belum selesai. Selesaikan pembayaran atau batalkan Top Up sebelumnya terlebih dahulu.", code: "ACTIVE_TOPUP_EXISTS", active_topup: { ...topupResponse(transition.topup), ok: false } }, { status: 409 });
         }
-      }
-      if (canExpire) {
-        await admin.from("topups").update({ status: "EXPIRED", updated_at: new Date().toISOString() }).eq("id", activeTopup.id).in("status", ["PENDING","VERIFYING"]);
-      } else {
+      } catch (statusError) {
+        logTopupGatewayError("topup-create", activeTopup, statusError);
         return NextResponse.json({ ok: false, error: "Masih ada Top Up yang belum selesai. Selesaikan pembayaran atau batalkan Top Up sebelumnya terlebih dahulu.", code: "ACTIVE_TOPUP_EXISTS", active_topup: { ...topupResponse(activeTopup), ok: false } }, { status: 409 });
       }
-    } else if (activeTopup && activeTopup.provider_order_id && activeTopup.idempotency_key !== idempotency_key) {
+    } else if (activeTopup && activeTopup.provider_order_id) {
       return NextResponse.json({ ok: false, error: "Masih ada Top Up yang belum selesai. Selesaikan pembayaran atau batalkan Top Up sebelumnya terlebih dahulu.", code: "ACTIVE_TOPUP_EXISTS", active_topup: { ...topupResponse(activeTopup), ok: false } }, { status: 409 });
     }
 
@@ -258,7 +252,8 @@ export async function POST(request: Request) {
     step = "insert_topup";
     const providerOrderId = `TOPUP-${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${crypto.randomUUID().replaceAll("-", "").slice(0, 10)}`;
     orderId = providerOrderId;
-    const insertPayload: Record<string, unknown> = { user_id: user.id, amount, admin_fee: adminFee, payment_amount: paymentAmount, fee_group: feeGroup(method), fee_type: feeType, fee_rate: feeRate, status: "PENDING", idempotency_key, provider: GATEWAY_PROVIDER, provider_order_id: providerOrderId, payment_method: method };
+    effectiveExpiry = new Date(Math.ceil(Date.now() / 1000) * 1000 + deadlineMinutes * 60 * 1000).toISOString();
+    const insertPayload: Record<string, unknown> = { user_id: user.id, amount, admin_fee: adminFee, payment_amount: paymentAmount, fee_group: feeGroup(method), fee_type: feeType, fee_rate: feeRate, status: "PENDING", idempotency_key, provider: GATEWAY_PROVIDER, provider_order_id: providerOrderId, payment_method: method, expires_at: effectiveExpiry };
     if (feeSnapshot) insertPayload.fee_snapshot = feeSnapshot;
     const { data: topup, error: insertError } = await admin.from("topups").insert(insertPayload).select("id").single();
     if (insertError || !topup) {
@@ -276,16 +271,13 @@ export async function POST(request: Request) {
       { id: "BIAYA_LAYANAN_CHANNEL", name: "Biaya Layanan Channel", price: channelFee.biaya_gateway },
       { id: "BIAYA_ADMIN", name: "Biaya Admin", price: channelFee.biaya_admin },
     ] : undefined;
-    const payment = await createGatewayTransaction(providerOrderId, paymentAmount, method, { expiryMinutes: deadlineMinutes, itemDetails });
+    const payment = await createGatewayTransaction(providerOrderId, paymentAmount, method, { expiryMinutes: deadlineMinutes, expiresAt: effectiveExpiry, itemDetails });
     const paymentNumber = extractGatewayPaymentNumber(payment);
     snapRedirectUrl = payment.redirect_url || null;
     snapPaymentNumber = paymentNumber || null;
     snapFee = payment.fee ?? 0;
     snapTotalPayment = payment.total_payment ?? paymentAmount;
     snapTxnId = payment.txn_id || null;
-    const providerExpiry = new Date(payment.expired_at).getTime();
-    const adminExpiry = Date.now() + deadlineMinutes * 60 * 1000;
-    effectiveExpiry = new Date(Math.min(providerExpiry, adminExpiry)).toISOString();
 
     step = "update_topup";
     const updatePayload: Record<string, unknown> = {
@@ -299,7 +291,7 @@ export async function POST(request: Request) {
     if (payment.txn_id) updatePayload.provider_txn_id = payment.txn_id;
     const { error: updateError } = await admin.from("topups").update(updatePayload).eq("id", topup.id).eq("status", "PENDING");
     if (updateError) throw updateError;
-    return NextResponse.json({ ok: true, id: topup.id, amount, saldo_masuk: channelFee?.saldo_masuk ?? amount, admin_fee: adminFee, biaya_gateway: channelFee?.biaya_gateway ?? null, total_biaya: channelFee?.total_biaya ?? null, payment_amount: paymentAmount, status: "PENDING", order_id: providerOrderId, payment_method: payment.payment_method, payment_number: paymentNumber || null, redirect_url: snapRedirectUrl, fee: payment.fee ?? 0, total_payment: payment.total_payment ?? paymentAmount, expired_at: effectiveExpiry, fee_snapshot: feeSnapshot }, { status: 201 });
+    return NextResponse.json({ ok: true, id: topup.id, amount, saldo_masuk: channelFee?.saldo_masuk ?? amount, admin_fee: adminFee, biaya_gateway: channelFee?.biaya_gateway ?? null, total_biaya: channelFee?.total_biaya ?? null, payment_amount: paymentAmount, status: "PENDING", order_id: providerOrderId, payment_method: payment.payment_method, payment_number: paymentNumber || null, redirect_url: snapRedirectUrl, fee: payment.fee ?? 0, total_payment: payment.total_payment ?? paymentAmount, expired_at: effectiveExpiry, fee_snapshot: feeSnapshot, server_time: new Date().toISOString() }, { status: 201 });
   } catch (error) {
     if (topupId && snapRedirectUrl) {
       const { data: current } = await admin.from("topups").select("status").eq("id", topupId).maybeSingle();

@@ -1,5 +1,8 @@
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import { createAdminClient } from "@/lib/supabase/admin";
+import { syncActiveTopupsForUser } from "@/lib/topup-lifecycle";
+import { formatRupiah } from "@/lib/utils";
 import TransactionCenter, { type TransactionEntry } from "@/components/TransactionCenter";
 import { containsInternalTerm, safeProductName } from "@/lib/labels";
 import { maskTarget, transactionStatusKind } from "@/lib/transaction-view";
@@ -38,6 +41,9 @@ export default async function TransactionsPage() {
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) redirect("/login");
 
+  const admin = createAdminClient();
+  await syncActiveTopupsForUser(admin, user.id, { dueOnly: true, source: "transactions-page", limit: 5 });
+
   const [{ data: orderRows }, { data: wallet }] = await Promise.all([
     supabase
       .from("orders")
@@ -56,6 +62,7 @@ export default async function TransactionsPage() {
 
   const [
     { data: walletTxRows },
+    { data: unsuccessfulTopups },
     { data: ppobRows },
     { data: targetRows },
     { data: brandRows },
@@ -71,6 +78,13 @@ export default async function TransactionsPage() {
           .order("created_at", { ascending: false })
           .limit(120)
       : Promise.resolve({ data: [] as AnyRow[] }),
+    supabase
+      .from("topups")
+      .select("id,amount,payment_amount,status,provider_order_id,payment_method,created_at,updated_at")
+      .eq("user_id", user.id)
+      .in("status", ["EXPIRED", "CANCELLED", "REJECTED"])
+      .order("updated_at", { ascending: false })
+      .limit(60),
     orderIds.length
       ? supabase
           .from("ppob_transactions")
@@ -221,12 +235,26 @@ export default async function TransactionsPage() {
       };
     });
 
-  const entries = [...orderEntries, ...walletEntries].sort(
+  const unsuccessfulTopupEntries: TransactionEntry[] = (unsuccessfulTopups || []).map((topup) => ({
+    id: topup.id,
+    kind: "topup",
+    title: "Top Up Saldo",
+    subtitle: topup.provider_order_id || "Top Up otomatis",
+    invoice: topup.provider_order_id || null,
+    amount: 0,
+    amountLabel: formatRupiah(topup.payment_amount ?? topup.amount),
+    status: topup.status,
+    date: topup.updated_at || topup.created_at,
+    href: "/transactions",
+    icon: topup.status === "EXPIRED" ? "hourglass" : topup.status === "CANCELLED" ? "ban" : "close_circle",
+  }));
+
+  const entries = [...orderEntries, ...walletEntries, ...unsuccessfulTopupEntries].sort(
     (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
   );
   const successCount = entries.filter((entry) => transactionStatusKind(entry.status) === "success").length;
   const processingCount = entries.filter((entry) => transactionStatusKind(entry.status) === "processing").length;
-  const hasTopup = walletTx.some((row) => row.type === "TOPUP");
+  const hasTopup = walletTx.some((row) => row.type === "TOPUP") || unsuccessfulTopupEntries.length > 0;
 
   return (
     <div className="customer-shell">

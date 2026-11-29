@@ -1,6 +1,8 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import { createAdminClient } from "@/lib/supabase/admin";
+import { syncActiveTopupsForUser } from "@/lib/topup-lifecycle";
 import { formatRupiah, formatDate } from "@/lib/utils";
 import StatusBadge from "@/components/StatusBadge";
 import Icon from "@/components/icons/Icon";
@@ -25,6 +27,8 @@ export default async function WalletPage() {
   const supabase = createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) redirect("/login");
+
+  await syncActiveTopupsForUser(createAdminClient(), user.id, { dueOnly: true, source: "wallet-page", limit: 5 });
 
   const { data: wallet } = await supabase
     .from("wallets")

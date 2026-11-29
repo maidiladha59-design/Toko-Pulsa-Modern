@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { getGatewayTransactionDetail, isGatewayConfigured, GATEWAY_PROVIDER } from '@/lib/midtrans';
 import { fulfillPpobOrder } from '@/lib/ppob/fulfill';
+import { applyVerifiedTopupProviderStatus, assertTopupGatewayEnvironment, type TopupLifecycleRecord } from '@/lib/topup-lifecycle';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -26,7 +27,7 @@ export async function GET(request: Request) {
   const payableTopupStatuses = [...activeStatuses, ...recoverableTopupStatuses];
 
   const { data: topups } = await admin.from('topups')
-    .select('id,status,amount,payment_amount,provider,provider_order_id,provider_txn_id,payment_method,expires_at,paid_at,created_at')
+    .select('id,user_id,status,amount,payment_amount,provider,provider_order_id,provider_txn_id,payment_method,expires_at,paid_at,gateway_snap_redirect_url,created_at')
     .eq('provider', GATEWAY_PROVIDER)
     .not('provider_order_id', 'is', null)
     .order('created_at', { ascending: false })
@@ -35,6 +36,9 @@ export async function GET(request: Request) {
   for (const topup of topups || []) {
     try {
       const lookupId = topup.provider_txn_id || topup.provider_order_id;
+      if (isGatewayConfigured() && lookupId && !topup.paid_at && payableTopupStatuses.includes(topup.status)) {
+        assertTopupGatewayEnvironment(topup as TopupLifecycleRecord);
+      }
       const provider = isGatewayConfigured() && lookupId && !topup.paid_at && payableTopupStatuses.includes(topup.status)
         ? await getGatewayTransactionDetail(lookupId)
         : null;
@@ -44,7 +48,8 @@ export async function GET(request: Request) {
         const internalAmount = Number(topup.payment_amount || topup.amount);
         const providerAmount = Number(provider.amount);
         const fraudStatus = String(provider.fraud_status || '').toLowerCase();
-        const matches = Boolean(provider.txn_id) && provider.order_id === topup.provider_order_id && providerAmount === internalAmount;
+        const matches = Boolean(provider.txn_id) && provider.order_id === topup.provider_order_id && providerAmount === internalAmount &&
+          (!topup.provider_txn_id || provider.txn_id === topup.provider_txn_id);
         let state = 'REVIEW';
         let discrepancy: string | null = null;
 
@@ -55,45 +60,11 @@ export async function GET(request: Request) {
           state = 'MISMATCH';
           discrepancy = 'Pembayaran memerlukan pemeriksaan fraud Midtrans.';
         } else {
-          if (provider.txn_id && provider.txn_id !== topup.provider_txn_id) {
-            const { error: saveError } = await admin.from('topups').update({ provider_txn_id: provider.txn_id, updated_at: new Date().toISOString() })
-              .eq('id', topup.id).in('status', payableTopupStatuses).is('paid_at', null);
-            if (saveError) throw saveError;
-          }
-
-          if (provider.status === 'completed') {
-            if (recoverableTopupStatuses.includes(topup.status) && !topup.paid_at) {
-              const { error: recoverError } = await admin.from('topups').update({ status: 'PENDING', updated_at: new Date().toISOString() })
-                .eq('id', topup.id).in('status', recoverableTopupStatuses).is('paid_at', null);
-              if (recoverError) throw recoverError;
-            }
-            const { data: current, error: currentError } = await admin.from('topups').select('status,paid_at').eq('id', topup.id).maybeSingle();
-            if (currentError) throw currentError;
-            if (current?.status === 'APPROVED') {
-              internalStatus = 'APPROVED';
-            } else if (current && activeStatuses.includes(current.status) && !current.paid_at) {
-              const { error: confirmError } = await admin.rpc('confirm_gateway_topup', {
-                p_topup_id: topup.id,
-                p_payment_method: topup.payment_method || 'qris',
-                p_completed_at: provider.completed_at || new Date().toISOString(),
-              });
-              if (confirmError) throw confirmError;
-              internalStatus = 'APPROVED';
-            } else {
-              throw Object.assign(new Error('TOPUP_NOT_RECOVERED'), { code: 'TOPUP_NOT_RECOVERED' });
-            }
-          } else if (['expired', 'canceled', 'failed'].includes(provider.status) && activeStatuses.includes(topup.status)) {
-            const status = provider.status === 'expired' ? 'EXPIRED' : provider.status === 'failed' ? 'REJECTED' : 'CANCELLED';
-            const { error: terminalError } = await admin.from('topups').update({ status, updated_at: new Date().toISOString() })
-              .eq('id', topup.id).in('status', activeStatuses);
-            if (terminalError) throw terminalError;
-            internalStatus = status;
-          } else if (provider.status === 'pending' && activeStatuses.includes(topup.status) && topup.expires_at &&
-              new Date(topup.expires_at).getTime() <= Date.now()) {
-            const { error: expiryError } = await admin.from('topups').update({ status: 'EXPIRED', updated_at: new Date().toISOString() })
-              .eq('id', topup.id).in('status', activeStatuses);
-            if (expiryError) throw expiryError;
-            internalStatus = 'EXPIRED';
+          const transition = await applyVerifiedTopupProviderStatus(admin, topup as TopupLifecycleRecord, provider, "reconciliation-cron");
+          internalStatus = transition.status;
+          if (transition.reviewRequired) {
+            checked.push({ type: "TOPUP", id: topup.id, state: "REVIEW" });
+            continue;
           }
         }
 
