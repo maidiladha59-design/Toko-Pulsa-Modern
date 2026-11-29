@@ -3,29 +3,18 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { formatRupiah } from "@/lib/utils";
+import { paymentMethodTitle } from "@/lib/labels";
 import Icon from "@/components/icons/Icon";
 
 type Props = {
   orderId: string;
   paymentMethod: "QRIS" | "BANK_VA";
   gatewayMethod: string;
-  paymentNumber: string;
+  paymentNumber: string | null;
   qrisImage?: string | null;
+  redirectUrl?: string | null;
   amount: number;
   expiredAt: string;
-};
-
-const bankNames: Record<string, string> = {
-  bca_va: "BCA Virtual Account",
-  bri_va: "BRI Virtual Account",
-  bni_va: "BNI Virtual Account",
-  cimb_niaga_va: "CIMB Niaga Virtual Account",
-  sampoerna_va: "Sampoerna Virtual Account",
-  bnc_va: "BNC Virtual Account",
-  maybank_va: "Maybank Virtual Account",
-  permata_va: "Permata Virtual Account",
-  atm_bersama_va: "ATM Bersama Virtual Account",
-  artha_graha_va: "Artha Graha Virtual Account",
 };
 
 function countdown(expiredAt: string) {
@@ -34,7 +23,7 @@ function countdown(expiredAt: string) {
 }
 
 export default function GatewayPayment({
-  orderId, paymentMethod, gatewayMethod, paymentNumber, qrisImage, amount, expiredAt,
+  orderId, paymentMethod, gatewayMethod, paymentNumber, qrisImage, redirectUrl, amount, expiredAt,
 }: Props) {
   const router = useRouter();
   const [remaining, setRemaining] = useState(() => countdown(expiredAt));
@@ -86,7 +75,7 @@ export default function GatewayPayment({
   }
 
   const isQris = paymentMethod === "QRIS";
-  const title = isQris ? "Scan QRIS" : (bankNames[gatewayMethod] || "Virtual Account");
+  const title = paymentMethodTitle(gatewayMethod || paymentMethod);
 
   return (
     <div className="rounded-3xl border border-app-border bg-app-surface p-6 text-center sm:p-8">
@@ -97,7 +86,15 @@ export default function GatewayPayment({
       <p className="mt-1 text-sm text-app-muted">Nominal transaksi</p>
       <p className="mt-1 text-3xl font-black tabular-nums text-app-kicker">{formatRupiah(amount)}</p>
 
-      {isQris && qrisImage ? (
+      {redirectUrl ? (
+        <div className="mt-5 rounded-2xl border border-gold-400/30 bg-app-accent-soft p-5">
+          <p className="font-black text-app-text">Lanjutkan pembayaran Anda</p>
+          <p className="mt-2 text-sm leading-6 text-app-muted">Halaman pembayaran akan menampilkan instruksi sesuai metode yang Anda pilih. Status pesanan ini tetap diperiksa otomatis.</p>
+          <a href={redirectUrl} target="_blank" rel="noopener noreferrer" className="btn-gold mt-4 inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-black transition">
+            <Icon name="arrow_right" size={16} />Lanjutkan Pembayaran
+          </a>
+        </div>
+      ) : isQris && qrisImage ? (
         <>
           <div className="mx-auto mt-5 w-fit rounded-2xl bg-white p-3">
             <img src={qrisImage} alt="QRIS pembayaran Aidil Store" className="h-64 w-64 sm:h-72 sm:w-72" />
@@ -106,11 +103,15 @@ export default function GatewayPayment({
             Bisa dibayar dengan aplikasi yang mendukung QRIS, termasuk mobile banking dan e-wallet yang mendukung QRIS.
           </p>
         </>
-      ) : (
+      ) : paymentNumber ? (
         <div className="mt-5 rounded-2xl border border-gold-400/30 bg-app-accent-soft p-5">
-          <p className="text-xs font-bold uppercase tracking-widest text-app-kicker">Nomor Virtual Account</p>
+          <p className="text-xs font-bold uppercase tracking-widest text-app-kicker">Nomor Pembayaran</p>
           <p className="mt-2 break-all text-2xl font-black tracking-widest text-app-text">{paymentNumber}</p>
-          <p className="mt-2 text-xs leading-5 text-app-muted">Transfer ke nomor VA di atas sesuai nominal. Sistem akan memeriksa status pembayaran secara otomatis.</p>
+          <p className="mt-2 text-xs leading-5 text-app-muted">Gunakan kode pembayaran di atas sesuai nominal. Sistem akan memeriksa status pembayaran secara otomatis.</p>
+        </div>
+      ) : (
+        <div className="mt-5 rounded-2xl border border-app-border bg-app-inset p-5 text-sm text-app-muted">
+          Instruksi pembayaran sedang disiapkan. Muat ulang halaman dalam beberapa saat.
         </div>
       )}
 

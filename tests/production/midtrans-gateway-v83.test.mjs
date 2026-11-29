@@ -65,10 +65,10 @@ test('customer and admin pages no longer mention FR3 NEWERA', () => {
   }
 });
 
-test('admin payment settings offers Midtrans-supported gateway methods', () => {
+test('admin payment settings offers the current Production registry', () => {
   const page = read('src/app/admin/payment-settings/page.tsx');
-  for (const m of ['qris', 'bca_va', 'bni_va', 'bri_va', 'permata_va']) {
-    assert.match(page, new RegExp(`'${m}'`), `payment settings must offer ${m}`);
-  }
+  assert.match(page, /import \{ ACTIVE_PAYMENT_METHODS \} from "@\/lib\/payment-methods"/);
+  assert.match(page, /ACTIVE_PAYMENT_METHODS\.map\(\(method\) => <option/);
+  assert.doesNotMatch(page, /bca_va/);
   assert.doesNotMatch(page, /FR3/i);
 });

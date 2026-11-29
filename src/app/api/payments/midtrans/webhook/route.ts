@@ -59,7 +59,7 @@ export async function POST(request: Request) {
   try {
     const { data: topupByOrder, error: topupByOrderError } = await admin
       .from("topups")
-      .select("id,user_id,amount,status,provider,provider_order_id,provider_txn_id,payment_method,payment_amount")
+      .select("id,user_id,amount,status,provider,provider_order_id,provider_txn_id,payment_method,payment_amount,paid_at")
       .eq("provider_order_id", orderId)
       .eq("provider", GATEWAY_PROVIDER)
       .maybeSingle();
@@ -69,7 +69,7 @@ export async function POST(request: Request) {
     if (!topup) {
       const { data: legacyTopup, error: legacyTopupError } = await admin
         .from("topups")
-        .select("id,user_id,amount,status,provider,provider_order_id,provider_txn_id,payment_method,payment_amount")
+        .select("id,user_id,amount,status,provider,provider_order_id,provider_txn_id,payment_method,payment_amount,paid_at")
         .eq("provider_txn_id", transactionId)
         .eq("provider", GATEWAY_PROVIDER)
         .maybeSingle();
@@ -81,7 +81,7 @@ export async function POST(request: Request) {
     if (!topup) {
       const { data: byReference, error: referenceError } = await admin
         .from("orders")
-        .select("id,order_number,status,total_amount,gateway_reference,gateway_txn_id,user_id,payment_method")
+        .select("id,order_number,status,total_amount,gateway_reference,gateway_txn_id,user_id,payment_method,paid_at")
         .eq("gateway_reference", orderId)
         .in("payment_method", ["QRIS", "BANK_VA"])
         .maybeSingle();
@@ -91,7 +91,7 @@ export async function POST(request: Request) {
       if (!order) {
         const { data: byNumber, error: numberError } = await admin
           .from("orders")
-          .select("id,order_number,status,total_amount,gateway_reference,gateway_txn_id,user_id,payment_method")
+          .select("id,order_number,status,total_amount,gateway_reference,gateway_txn_id,user_id,payment_method,paid_at")
           .eq("order_number", orderId)
           .in("payment_method", ["QRIS", "BANK_VA"])
           .maybeSingle();
@@ -101,64 +101,37 @@ export async function POST(request: Request) {
     }
 
     if (!topup && !order) return NextResponse.json({ ok: true, unmatched: true });
-    if (topup && ACTIVE_STATUSES.includes(String(topup.status)) === false && String(topup.status) !== "APPROVED") {
+    if (topup && String(topup.status) === "APPROVED") {
+      return NextResponse.json({ ok: true, [PAID_STATUSES.includes(transactionStatus) ? "duplicate" : "ignored"]: true });
+    }
+    if (topup && !ACTIVE_STATUSES.includes(String(topup.status)) && !PAID_STATUSES.includes(transactionStatus)) {
       return NextResponse.json({ ok: true, ignored: true });
     }
-    if (order && String(order.status) !== "PENDING" && !["PROCESSING", "COMPLETED", "REFUNDED"].includes(String(order.status))) {
-      return NextResponse.json({ ok: true, ignored: true });
+    if (order && ["PROCESSING", "COMPLETED"].includes(String(order.status))) {
+      return NextResponse.json({ ok: true, [PAID_STATUSES.includes(transactionStatus) ? "duplicate" : "ignored"]: true });
     }
-    if ((topup?.status === "APPROVED" || ["PROCESSING", "COMPLETED"].includes(String(order?.status))) && PAID_STATUSES.includes(transactionStatus)) {
-      return NextResponse.json({ ok: true, duplicate: true });
+    if (order && !["PENDING", "REFUNDED"].includes(String(order.status)) && !PAID_STATUSES.includes(transactionStatus)) {
+      return NextResponse.json({ ok: true, ignored: true });
     }
 
     const eventKey = crypto.createHash("sha256").update(`${transactionId}|${transactionStatus}|${orderId}`).digest("hex");
-    const { data: existingEvent, error: existingEventError } = await admin
-      .from("ppob_webhook_events")
-      .select("id,status")
-      .eq("provider", GATEWAY_PROVIDER)
-      .eq("event_key", eventKey)
-      .maybeSingle();
-    if (existingEventError) throw existingEventError;
-    if (existingEvent?.status === "PROCESSED" || existingEvent?.status === "IGNORED") {
-      return NextResponse.json({ ok: true, duplicate: true });
-    }
-
-    let eventId = existingEvent?.id || "";
-    if (existingEvent) {
-      const { error: resetError } = await admin.from("ppob_webhook_events").update({
-        status: "RECEIVED",
-        error_message: null,
-        processed_at: null,
-      }).eq("id", existingEvent.id);
-      if (resetError) throw resetError;
-    } else {
-      const { data: inserted, error: insertError } = await admin.from("ppob_webhook_events").insert({
-        provider: GATEWAY_PROVIDER,
-        event_key: eventKey,
-        ref_id: orderId,
-        payload: { transaction_id: transactionId, order_id: orderId, status: transactionStatus, gross_amount: grossAmount },
-        status: "RECEIVED",
-      }).select("id").maybeSingle();
-      if (insertError) {
-        const { data: raced } = await admin.from("ppob_webhook_events").select("id,status")
-          .eq("provider", GATEWAY_PROVIDER).eq("event_key", eventKey).maybeSingle();
-        if (raced?.status === "PROCESSED" || raced?.status === "IGNORED") return NextResponse.json({ ok: true, duplicate: true });
-        if (!raced) throw insertError;
-        eventId = raced.id;
-        const { error: resetError } = await admin.from("ppob_webhook_events").update({ status: "RECEIVED", error_message: null, processed_at: null }).eq("id", raced.id);
-        if (resetError) throw resetError;
-      } else {
-        eventId = inserted?.id || "";
-      }
-    }
-    if (!eventId) throw new Error("WEBHOOK_EVENT_NOT_CLAIMED");
+    const claimToken = crypto.randomUUID();
+    const { data: eventId, error: claimError } = await admin.rpc("claim_gateway_webhook_event", {
+      p_provider: GATEWAY_PROVIDER,
+      p_event_key: eventKey,
+      p_ref_id: orderId,
+      p_payload: { transaction_id: transactionId, order_id: orderId, status: transactionStatus, gross_amount: grossAmount },
+      p_claim_token: claimToken,
+    });
+    if (claimError) throw claimError;
+    if (!eventId) return NextResponse.json({ ok: true, duplicate: true });
 
     const markIgnored = async (code: string) => {
       const { error } = await admin.from("ppob_webhook_events").update({
         status: "IGNORED",
         error_message: code,
         processed_at: new Date().toISOString(),
-      }).eq("id", eventId);
+      }).eq("id", eventId).eq("claim_token", claimToken).eq("status", "RECEIVED");
       if (error) throw error;
     };
 
@@ -181,15 +154,22 @@ export async function POST(request: Request) {
 
       if (topup) {
         if (detail.txn_id && detail.txn_id !== topup.provider_txn_id) {
+          const recovering = !ACTIVE_STATUSES.includes(String(topup.status)) && !topup.paid_at;
           const { error: saveError } = await admin.from("topups").update({
             provider_txn_id: detail.txn_id,
+            ...(recovering ? { status: "PENDING" } : {}),
             updated_at: new Date().toISOString(),
-          }).eq("id", topup.id).in("status", ACTIVE_STATUSES);
+          }).eq("id", topup.id).in("status", recovering ? ["EXPIRED", "CANCELLED", "REJECTED"] : ACTIVE_STATUSES);
           if (saveError) throw saveError;
         }
 
         if (detailStatus === "completed" && String(detail.fraud_status || "").toLowerCase() !== "deny" &&
             String(detail.fraud_status || "").toLowerCase() !== "challenge") {
+          if (!ACTIVE_STATUSES.includes(String(topup.status)) && !topup.paid_at) {
+            const { error: recoverError } = await admin.from("topups").update({ status: "PENDING", updated_at: new Date().toISOString() })
+              .eq("id", topup.id).in("status", ["EXPIRED", "CANCELLED", "REJECTED"]).is("paid_at", null);
+            if (recoverError) throw recoverError;
+          }
           const { error: confirmError } = await admin.rpc("confirm_gateway_topup", {
             p_topup_id: topup.id,
             p_payment_method: topup.payment_method || "qris",
@@ -219,15 +199,22 @@ export async function POST(request: Request) {
         }
       } else if (order) {
         if (detail.txn_id && detail.txn_id !== order.gateway_txn_id) {
+          const recovering = order.status === "FAILED" && !order.paid_at;
           const { error: saveError } = await admin.from("orders").update({
             gateway_txn_id: detail.txn_id,
+            ...(recovering ? { status: "PENDING" } : {}),
             updated_at: new Date().toISOString(),
-          }).eq("id", order.id).eq("status", "PENDING");
+          }).eq("id", order.id).eq("status", recovering ? "FAILED" : "PENDING");
           if (saveError) throw saveError;
         }
 
         if (detailStatus === "completed" && String(detail.fraud_status || "").toLowerCase() !== "deny" &&
             String(detail.fraud_status || "").toLowerCase() !== "challenge") {
+          if (order.status === "FAILED" && !order.paid_at) {
+            const { error: recoverError } = await admin.from("orders").update({ status: "PENDING", updated_at: new Date().toISOString() })
+              .eq("id", order.id).eq("status", "FAILED").is("paid_at", null);
+            if (recoverError) throw recoverError;
+          }
           const { error: confirmError } = await admin.rpc("confirm_gateway_payment", { p_order_id: order.id });
           if (confirmError) throw confirmError;
           try {
@@ -262,7 +249,7 @@ export async function POST(request: Request) {
       const { error: processedError } = await admin.from("ppob_webhook_events").update({
         status: "PROCESSED",
         processed_at: new Date().toISOString(),
-      }).eq("id", eventId);
+      }).eq("id", eventId).eq("claim_token", claimToken).eq("status", "RECEIVED");
       if (processedError) throw processedError;
       return NextResponse.json({ ok: true });
     } catch (error) {
@@ -270,7 +257,7 @@ export async function POST(request: Request) {
         status: "ERROR",
         error_message: errorCode(error).slice(0, 100),
         processed_at: new Date().toISOString(),
-      }).eq("id", eventId);
+      }).eq("id", eventId).eq("claim_token", claimToken).eq("status", "RECEIVED");
       if (eventError) throw eventError;
       logFailure("MIDTRANS WEBHOOK ERROR", topup ? { topup_id: topup.id } : { order_id: order.id }, error);
       return NextResponse.json({ ok: false }, { status: 503 });

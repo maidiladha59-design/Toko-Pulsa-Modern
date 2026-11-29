@@ -246,4 +246,52 @@ begin
 end;
 $$;
 
+alter table public.ppob_webhook_events
+  add column if not exists claim_token text;
+
+create or replace function public.claim_gateway_webhook_event(
+  p_provider text,
+  p_event_key text,
+  p_ref_id text,
+  p_payload jsonb,
+  p_claim_token text
+)
+returns uuid
+language plpgsql
+security definer set search_path = public
+as $$
+declare
+  v_id uuid;
+  v_status text;
+  v_received_at timestamptz;
+begin
+  insert into public.ppob_webhook_events(provider, event_key, ref_id, payload, status, claim_token)
+  values (p_provider, p_event_key, p_ref_id, p_payload, 'RECEIVED', p_claim_token)
+  on conflict (provider, event_key) do nothing
+  returning id into v_id;
+
+  if v_id is not null then return v_id; end if;
+
+  select id, status, received_at into v_id, v_status, v_received_at
+  from public.ppob_webhook_events
+  where provider = p_provider and event_key = p_event_key
+  for update;
+
+  if v_status in ('PROCESSED', 'IGNORED') then return null; end if;
+  if v_status = 'RECEIVED' and v_received_at > now() - interval '5 minutes' then
+    return null;
+  end if;
+
+  update public.ppob_webhook_events
+  set status = 'RECEIVED', received_at = now(), processed_at = null, error_message = null, claim_token = p_claim_token
+  where id = v_id
+  returning id into v_id;
+
+  return v_id;
+end;
+$$;
+
+revoke all on function public.claim_gateway_webhook_event(text, text, text, jsonb, text) from public, anon, authenticated;
+grant execute on function public.claim_gateway_webhook_event(text, text, text, jsonb, text) to service_role;
+
 commit;

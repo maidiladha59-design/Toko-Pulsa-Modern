@@ -100,7 +100,7 @@ test('v104 detail pesanan: gambar, target penuh, invoice/SN dapat disalin, beli 
   assert.match(page, /Beli Lagi/);
   assert.match(page, /Bantuan/);
   assert.match(page, /\/bantuan\?order=/);
-  assert.match(page, /paymentMethodLabel\(order\.payment_method\)/);
+  assert.match(page, /paymentMethodLabel\(order\.gateway_method \|\| order\.payment_method\)/);
   assert.match(page, /Biaya Admin/);
   assert.match(page, /Dikembalikan ke saldo/);
   assert.match(page, /GENERIC_ERRORS\.serviceDown/);

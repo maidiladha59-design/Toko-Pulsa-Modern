@@ -94,12 +94,16 @@ export async function POST(request: Request) {
   }
 
   let snapRedirectUrl: string | null = null;
+  let snapExpiredAt: string | null = null;
+  let snapTotalPayment: number | null = null;
   try {
     const payment = await createGatewayTransaction(o.order_number, o.total_amount, gatewayMethod as GatewayMethod);
     const isQris = ['qris', 'gopay'].includes(gatewayMethod);
     const paymentNumber = extractGatewayPaymentNumber(payment);
     const totalPayment = payment.total_payment ?? o.total_amount;
     snapRedirectUrl = payment.redirect_url || null;
+    snapExpiredAt = payment.expired_at || null;
+    snapTotalPayment = payment.total_payment ?? o.total_amount;
     if (!snapRedirectUrl) throw new Error('GATEWAY_INVALID_RESPONSE');
     const updatePayload: Record<string, unknown> = {
       payment_method:isQris?'QRIS':'BANK_VA', gateway_reference:o.order_number, gateway_method:gatewayMethod,
@@ -119,6 +123,15 @@ export async function POST(request: Request) {
         await admin.from('orders').update({ status:'FAILED', updated_at:new Date().toISOString() }).eq('id',o.order_id).eq('status','PENDING');
       } else {
         console.error('[ppob/postpaid] pembatalan Snap gagal', JSON.stringify({ order_id:o.order_id, code:cancellation && !cancellation.success ? cancellation.code : 'SNAP_TOKEN_MISSING' }));
+        const { error: resumeError } = await admin.from('orders').update({
+          gateway_reference:o.order_number, gateway_method:gatewayMethod,
+          payment_method:['qris','gopay'].includes(gatewayMethod)?'QRIS':'BANK_VA',
+          gateway_snap_redirect_url:snapRedirectUrl, qris_expired_at:snapExpiredAt,
+          gateway_total_payment:snapTotalPayment, updated_at:new Date().toISOString()
+        }).eq('id',o.order_id).eq('status','PENDING');
+        if (!resumeError) {
+          return NextResponse.json({ order_id:o.order_id, order_number:o.order_number, amount:snapTotalPayment ?? o.total_amount, payment_method:['qris','gopay'].includes(gatewayMethod)?'QRIS':'BANK_VA', gateway_method:gatewayMethod, payment_number:null, redirect_url:snapRedirectUrl, expired_at:snapExpiredAt, qris_image:null }, { status:201 });
+        }
       }
     } else {
       await admin.from('orders').update({ status:'FAILED', updated_at:new Date().toISOString() }).eq('id',o.order_id).eq('status','PENDING');
@@ -134,7 +147,7 @@ export async function POST(request: Request) {
       status_code:gateway?.statusCode ?? null,
       status_message:gateway?.statusMessage ?? null,
       response_body:gateway?.responseBody ?? null,
-      error:gateway ? null : e instanceof Error ? e.message : String(e),
+      error:gateway ? null : e instanceof Error ? e.name : 'UNKNOWN',
     }));
     return NextResponse.json({ message:gateway?.customerMessage || 'Gagal membuat instruksi pembayaran.' }, { status:502 });
   }

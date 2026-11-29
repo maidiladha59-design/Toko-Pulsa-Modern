@@ -56,7 +56,7 @@ test("v110 preflight mengenal migrasi dan urutan wajib berakhir di 110", () => {
   assert.match(script, /migrations_v110_bottom_nav\.sql/);
   assert.match(script, /'bottom_nav_shop'/);
   assert.match(script, /'bottom_nav_admin'/);
-  assert.match(script, /100,105,106,107,108,109,110\]/);
+  assert.match(script, /100,105,106,107,108,109,110,112\]/);
 });
 
 test("v110 lib: tujuh varian, batas item, target internal, normalisasi aman", () => {

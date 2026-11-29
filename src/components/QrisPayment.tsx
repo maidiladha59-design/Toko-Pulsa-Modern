@@ -80,7 +80,7 @@ export default function QrisPayment({ orderId, qrisImage, amount, expiredAt, onS
         <Image src={qrisImage} alt="QRIS Payment" width={256} height={256} unoptimized className="h-64 w-64" />
       </div>
       <p className="mt-4 text-3xl font-black tabular-nums text-app-kicker">{formatRupiah(amount)}</p>
-      <p className="mt-1 text-xs text-app-subtle">Scan kode QRIS di atas menggunakan aplikasi DANA, GoPay, OVO, ShopeePay, m-banking, atau aplikasi pendukung QRIS lainnya.</p>
+      <p className="mt-1 text-xs text-app-subtle">Scan kode QRIS di atas menggunakan aplikasi GoPay atau aplikasi pendukung QRIS lainnya.</p>
       <div className="mx-auto mt-4 flex w-fit items-center gap-2 rounded-full bg-app-accent-soft px-4 py-2 text-sm font-bold tabular-nums text-app-kicker">
         <span className="h-2 w-2 animate-pulse rounded-full bg-gold-400" /> Menunggu pembayaran · {label}
       </div>

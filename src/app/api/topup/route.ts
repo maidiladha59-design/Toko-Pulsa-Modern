@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { cancelSnapTransaction, createGatewayTransaction, extractGatewayPaymentNumber, getSnapTokenFromRedirectUrl, isGatewayConfigured, GatewayError, GATEWAY_PROVIDER, GATEWAY_METHODS, type GatewayMethod } from "@/lib/midtrans";
+import { cancelSnapTransaction, createGatewayTransaction, extractGatewayPaymentNumber, getGatewayTransactionDetail, getSnapTokenFromRedirectUrl, isGatewayConfigured, GatewayError, GATEWAY_PROVIDER, GATEWAY_METHODS, type GatewayMethod } from "@/lib/midtrans";
 import { getActivePaymentMethod } from "@/lib/payment-methods";
 import { calculateTopupFee, FEE_FORMULA_VERSION, toChannelFeeInput, type FeeBreakdown } from "@/lib/topup-fee";
 import { checkKycLimit } from "@/lib/kyc-limits-server";
@@ -54,14 +54,15 @@ async function isMethodEnabled(admin: ReturnType<typeof createAdminClient>, meth
 
 function topupResponse(row: Record<string, any>) {
   const pending = ["PENDING", "VERIFYING"].includes(String(row.status));
+  const fees = snapshotFields(row.fee_snapshot);
   return {
     ok: true,
     id: row.id,
     amount: row.amount,
-    saldo_masuk: row.fee_snapshot?.saldo_masuk ?? row.amount,
+    saldo_masuk: fees.saldo_masuk ?? row.amount,
     admin_fee: row.admin_fee ?? 0,
-    biaya_gateway: row.fee_snapshot?.biaya_gateway ?? null,
-    total_biaya: row.fee_snapshot?.biaya_gateway != null && row.fee_snapshot?.biaya_admin != null ? Number(row.fee_snapshot.biaya_gateway) + Number(row.fee_snapshot.biaya_admin) : null,
+    biaya_gateway: fees.biaya_gateway,
+    total_biaya: fees.total_biaya,
     payment_amount: row.payment_amount ?? row.amount + (row.admin_fee ?? 0),
     status: row.status,
     order_id: row.provider_order_id,
@@ -71,7 +72,7 @@ function topupResponse(row: Record<string, any>) {
     fee: row.gateway_fee ?? 0,
     total_payment: row.gateway_total_payment,
     expired_at: row.expires_at,
-    ...snapshotFields(row.fee_snapshot),
+    fee_snapshot: fees.fee_snapshot,
   };
 }
 
@@ -144,7 +145,7 @@ export async function POST(request: Request) {
       console.error("[topup] input tidak valid", JSON.stringify({ step, issues }));
       return NextResponse.json(
         methodInvalid
-          ? { ok: false, error: "Metode pembayaran tidak dikenali. Muat ulang halaman lalu pilih metode yang tersedia.", code: "METHOD_UNAVAILABLE" }
+          ? { ok: false, error: METHOD_UNAVAILABLE, code: "METHOD_UNAVAILABLE" }
           : { ok: false, error: "Nominal Top Up tidak valid. Periksa kembali nominal yang dimasukkan.", code: "INVALID_INPUT" },
         { status: 400 }
       );
@@ -159,9 +160,28 @@ export async function POST(request: Request) {
     const deadlineMinutes = await getDeadlineMinutes(admin);
     // Expire stale unpaid top-up before enforcing the one-active-top-up rule.
     step = "check_active_topup";
-    const { data: activeTopup } = await admin.from("topups").select("id,status,expires_at,amount,payment_amount,payment_method,payment_number,gateway_snap_redirect_url,provider_order_id,admin_fee,gateway_fee,gateway_total_payment,idempotency_key,fee_snapshot").eq("user_id", user.id).in("status", ["PENDING","VERIFYING"]).order("created_at", { ascending: false }).limit(1).maybeSingle();
+    const { data: activeTopup } = await admin.from("topups").select("id,status,expires_at,amount,payment_amount,payment_method,payment_number,gateway_snap_redirect_url,provider_order_id,provider_txn_id,admin_fee,gateway_fee,gateway_total_payment,idempotency_key,fee_snapshot").eq("user_id", user.id).in("status", ["PENDING","VERIFYING"]).order("created_at", { ascending: false }).limit(1).maybeSingle();
     if (activeTopup?.expires_at && new Date(activeTopup.expires_at).getTime() <= Date.now()) {
-      await admin.from("topups").update({ status: "EXPIRED", updated_at: new Date().toISOString() }).eq("id", activeTopup.id).in("status", ["PENDING","VERIFYING"]);
+      const lookupId = activeTopup.provider_txn_id || activeTopup.provider_order_id;
+      let canExpire = false;
+      if (lookupId) {
+        try {
+          const detail = await getGatewayTransactionDetail(lookupId);
+          const expectedAmount = Number(activeTopup.payment_amount || activeTopup.amount);
+          canExpire = detail.order_id === activeTopup.provider_order_id &&
+            Number(detail.amount) === expectedAmount && detail.status !== "completed";
+        } catch (statusError) {
+          console.error("[topup] status kedaluwarsa belum dapat diverifikasi", JSON.stringify({
+            order_id: activeTopup.provider_order_id,
+            code: statusError instanceof GatewayError ? statusError.code : "STATUS_CHECK_FAILED",
+          }));
+        }
+      }
+      if (canExpire) {
+        await admin.from("topups").update({ status: "EXPIRED", updated_at: new Date().toISOString() }).eq("id", activeTopup.id).in("status", ["PENDING","VERIFYING"]);
+      } else {
+        return NextResponse.json({ ok: false, error: "Masih ada Top Up yang belum selesai. Selesaikan pembayaran atau batalkan Top Up sebelumnya terlebih dahulu.", code: "ACTIVE_TOPUP_EXISTS", active_topup: { ...topupResponse(activeTopup), ok: false } }, { status: 409 });
+      }
     } else if (activeTopup && activeTopup.provider_order_id && activeTopup.idempotency_key !== idempotency_key) {
       return NextResponse.json({ ok: false, error: "Masih ada Top Up yang belum selesai. Selesaikan pembayaran atau batalkan Top Up sebelumnya terlebih dahulu.", code: "ACTIVE_TOPUP_EXISTS", active_topup: { ...topupResponse(activeTopup), ok: false } }, { status: 409 });
     }
@@ -287,6 +307,17 @@ export async function POST(request: Request) {
             http_status: cancellation && !cancellation.success ? cancellation.httpStatus : null,
             response_body: cancellation && !cancellation.success ? cancellation.responseBody : null,
           }));
+          const { data: resumeRow } = await admin.from("topups").select("*").eq("id", topupId).maybeSingle();
+          if (resumeRow && ["PENDING", "VERIFYING"].includes(String(resumeRow.status))) {
+            const { error: redirectError } = await admin.from("topups").update({
+              gateway_snap_redirect_url: snapRedirectUrl,
+              updated_at: new Date().toISOString(),
+            }).eq("id", topupId).in("status", ["PENDING", "VERIFYING"]);
+            if (!redirectError) {
+              const { data: saved } = await admin.from("topups").select("*").eq("id", topupId).maybeSingle();
+              if (saved) return NextResponse.json(topupResponse(saved), { status: 201 });
+            }
+          }
         }
       }
     } else if (topupId) {
@@ -308,7 +339,7 @@ export async function POST(request: Request) {
       status_code: gateway?.statusCode ?? null,
       status_message: gateway?.statusMessage ?? null,
       response_body: gateway?.responseBody ?? null,
-      error: gateway ? null : error instanceof Error ? error.message : String(error),
+      error: gateway ? null : error instanceof Error ? error.name : "UNKNOWN",
     }));
     const midtransCode = Number(gateway?.statusCode ?? gateway?.httpStatus);
     if (gateway?.kind === "TIMEOUT") return NextResponse.json({ ok: false, error: "Penyedia pembayaran lambat merespons, coba lagi", code: "GATEWAY_TIMEOUT" }, { status: 504 });
@@ -324,6 +355,6 @@ export async function POST(request: Request) {
     if (midtransCode === 410) return NextResponse.json({ ok: false, error: "Pembayaran ditolak untuk transaksi ini. Silakan pilih metode lain.", code: "GATEWAY_ACCOUNT_BLOCKED" }, { status: 502 });
     if (midtransCode === 429) return NextResponse.json({ ok: false, error: "Penyedia pembayaran sedang membatasi permintaan. Mohon tunggu sebentar lalu coba lagi.", code: "GATEWAY_RATE_LIMITED" }, { status: 502 });
     if (midtransCode === 202) return NextResponse.json({ ok: false, error: "Transaksi ditolak oleh penyedia pembayaran. Silakan pilih metode lain.", code: "GATEWAY_DENIED" }, { status: 502 });
-    return NextResponse.json({ ok: false, error: "Permintaan pembayaran ditolak, coba metode lain", code: "GATEWAY_REJECTED" }, { status: 502 });
+    return NextResponse.json({ ok: false, error: gateway?.customerMessage || "Permintaan pembayaran ditolak, coba metode lain", code: gateway?.code || "GATEWAY_REJECTED" }, { status: 502 });
   }
 }

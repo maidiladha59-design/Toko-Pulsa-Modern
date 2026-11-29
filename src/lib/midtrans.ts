@@ -546,6 +546,7 @@ export type GatewayTransactionStatus = {
 // Error terstruktur lama — dipertahankan karena route (mis. /api/topup) memeriksa
 // kind & statusCode untuk memilih pesan ramah. Dibangun dari MidtransError baru.
 export class GatewayError extends Error {
+  code: string;
   kind: "TIMEOUT" | "UNREACHABLE" | "HTTP";
   httpStatus: number | null;
   statusCode: number | null;
@@ -553,27 +554,25 @@ export class GatewayError extends Error {
   responseBody: string | null;
   environment: "sandbox" | "production" | null;
   endpoint: string | null;
-  paymentType: string | null;
-  bank: string | null;
   paymentChannel: string | null;
   customerMessage: string | null;
   constructor(
     kind: GatewayError["kind"],
     detail: {
+      code?: string;
       httpStatus?: number | null;
       statusCode?: number | string | null;
       statusMessage?: string | null;
       responseBody?: string | null;
       environment?: "sandbox" | "production" | null;
       endpoint?: string | null;
-      paymentType?: string | null;
-      bank?: string | null;
       paymentChannel?: string | null;
       customerMessage?: string | null;
     } = {}
   ) {
     super(kind === "TIMEOUT" ? "GATEWAY_TIMEOUT" : kind === "UNREACHABLE" ? "GATEWAY_UNREACHABLE" : `GATEWAY_HTTP_${detail.httpStatus ?? "?"}`);
     this.name = "GatewayError";
+    this.code = detail.code || this.message;
     this.kind = kind;
     this.httpStatus = detail.httpStatus ?? null;
     const code = Number(detail.statusCode);
@@ -582,8 +581,6 @@ export class GatewayError extends Error {
     this.responseBody = detail.responseBody ?? null;
     this.environment = detail.environment ?? null;
     this.endpoint = detail.endpoint ?? null;
-    this.paymentType = detail.paymentType ?? null;
-    this.bank = detail.bank ?? null;
     this.paymentChannel = detail.paymentChannel ?? null;
     this.customerMessage = detail.customerMessage ?? null;
   }
@@ -594,15 +591,14 @@ function bridgeError(
   context: {
     environment?: "sandbox" | "production";
     endpoint?: string;
-    paymentType?: string;
-    bank?: string;
     paymentChannel?: string;
-    customerMessage?: string;
+    customerMessage?: string | null;
   } = {}
 ): GatewayError {
-  if (error.code === "TIMEOUT") return new GatewayError("TIMEOUT", { ...context, customerMessage: error.message_id });
-  if (error.code === "UNREACHABLE") return new GatewayError("UNREACHABLE", { ...context, customerMessage: error.message_id });
+  if (error.code === "TIMEOUT") return new GatewayError("TIMEOUT", { ...context, code: error.code, customerMessage: error.message_id });
+  if (error.code === "UNREACHABLE") return new GatewayError("UNREACHABLE", { ...context, code: error.code, customerMessage: error.message_id });
   return new GatewayError("HTTP", {
+    code: error.code,
     httpStatus: error.httpStatus,
     statusCode: error.statusCode,
     statusMessage: error.message_debug,

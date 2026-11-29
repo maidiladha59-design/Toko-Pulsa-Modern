@@ -25,15 +25,6 @@ const ORDER_MESSAGE: Record<string, string> = {
   REFUNDED: "Dana telah dikembalikan ke saldo Anda.",
 };
 
-const bankNames: Record<string, string> = {
-  bca_va: "BCA Virtual Account",
-  bri_va: "BRI Virtual Account", bni_va: "BNI Virtual Account",
-  cimb_niaga_va: "CIMB Niaga Virtual Account", sampoerna_va: "Sampoerna Virtual Account",
-  bnc_va: "BNC Virtual Account", maybank_va: "Maybank Virtual Account",
-  permata_va: "Permata Virtual Account", atm_bersama_va: "ATM Bersama Virtual Account",
-  artha_graha_va: "Artha Graha Virtual Account",
-};
-
 function relation<T>(value: T | T[] | null | undefined): T | null {
   if (Array.isArray(value)) return value[0] || null;
   return value || null;
@@ -45,7 +36,7 @@ export default async function OrderDetailPage({ params }: { params: { id: string
   if (!user) redirect("/login");
 
   const { data: order } = await supabase.from("orders")
-    .select("id, order_number, total_amount, status, created_at, user_id, payment_method, gateway_method, gateway_txn_id, payment_number, qris_payload, qris_expired_at, gateway_fee, gateway_total_payment")
+    .select("id, order_number, total_amount, status, created_at, user_id, payment_method, gateway_method, gateway_reference, gateway_txn_id, payment_number, qris_payload, qris_expired_at, gateway_snap_redirect_url, gateway_fee, gateway_total_payment")
     .eq("id", params.id).single();
 
   if (!order || order.user_id !== user.id) notFound();
@@ -111,15 +102,13 @@ export default async function OrderDetailPage({ params }: { params: { id: string
   const adminFee = Number(order.gateway_fee || 0);
   const refundAmount = refund?.status === "COMPLETED" ? Number(refund.amount || 0) : 0;
   const isProcessing = ["PENDING", "PROCESSING"].includes(order.status);
-  const methodLabel = order.payment_method === "BANK_VA"
-    ? bankNames[order.gateway_method || ""] || "Virtual Account"
-    : paymentMethodLabel(order.payment_method);
+  const methodLabel = paymentMethodLabel(order.gateway_method || order.payment_method);
 
   const showGateway = ["QRIS", "BANK_VA"].includes(order.payment_method) &&
-    order.status === "PENDING" && order.payment_number && order.qris_expired_at &&
+    order.status === "PENDING" && (order.gateway_snap_redirect_url || order.payment_number) && order.qris_expired_at &&
     new Date(order.qris_expired_at).getTime() > Date.now();
 
-  const qrisImage = showGateway && order.payment_method === "QRIS" && order.qris_payload
+  const qrisImage = showGateway && !order.gateway_snap_redirect_url && order.payment_method === "QRIS" && order.qris_payload
     ? await renderQrImage(order.qris_payload as string, 360)
     : null;
 
@@ -187,8 +176,9 @@ export default async function OrderDetailPage({ params }: { params: { id: string
                 orderId={order.id}
                 paymentMethod={order.payment_method as "QRIS" | "BANK_VA"}
                 gatewayMethod={order.gateway_method || "qris"}
-                paymentNumber={order.payment_number as string}
+                paymentNumber={order.payment_number as string | null}
                 qrisImage={qrisImage}
+                redirectUrl={order.gateway_snap_redirect_url as string | null}
                 amount={Number(order.gateway_total_payment || order.total_amount)}
                 expiredAt={order.qris_expired_at as string}
               />

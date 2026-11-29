@@ -161,7 +161,7 @@ test('v93 preflight mendaftarkan file, versi, dan definisi wajib', () => {
   const script = read('scripts/migration-preflight.mjs');
 
   assert.match(script, /migrations_v93_manual_topup\.sql/);
-  assert.match(script, /90,93,94,97,98,99,100,105,106,107,108,109,110]/);
+  assert.match(script, /90,93,94,97,98,99,100,105,106,107,108,109,110,112]/);
   for (const keyword of [
     'manual_topup_channels',
     'manual_topup_requests',
@@ -343,10 +343,11 @@ test('v93 tidak menyentuh alur Midtrans/ledger gateway dan tidak memuat kredensi
   const topupRoute = read('src/app/api/topup/route.ts');
   assert.match(topupRoute, /createGatewayTransaction/);
   assert.match(topupRoute, /MIDTRANS_SERVER_KEY/);
-  assert.match(topupRoute, /if \(!isGatewayConfigured\(\)\)/);
+  assert.match(topupRoute, /const serverKeySet = Boolean\(String\(process\.env\.MIDTRANS_SERVER_KEY/);
+  assert.match(topupRoute, /if \(!serverKeySet \|\| !modeSet\)/);
 
   const webhook = read('src/app/api/payments/midtrans/webhook/route.ts');
-  assert.match(webhook, /signature_key|signatureKey|sha512/i);
+  assert.match(webhook, /verifyGatewayWebhookSignature\(rawBody\)/);
   assert.match(webhook, /getGatewayTransactionDetail|confirm_gateway_topup/);
 
   for (const file of [

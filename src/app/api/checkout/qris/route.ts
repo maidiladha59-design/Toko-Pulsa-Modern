@@ -114,10 +114,14 @@ export async function POST(request: Request) {
   }
 
   let snapRedirectUrl: string | null = null;
+  let snapExpiredAt: string | null = null;
+  let snapTotalPayment: number | null = null;
   try {
     const payment = await createGatewayTransaction(order_number, payableAmount, "qris");
     const paymentNumber = extractGatewayPaymentNumber(payment);
     snapRedirectUrl = payment.redirect_url || null;
+    snapExpiredAt = payment.expired_at || null;
+    snapTotalPayment = payment.total_payment ?? payableAmount;
     if (!snapRedirectUrl) throw new Error("GATEWAY_INVALID_RESPONSE");
     const updatePayload: Record<string, unknown> = {
       gateway_reference: order_number,
@@ -142,6 +146,17 @@ export async function POST(request: Request) {
         await admin.from("orders").update({ status: "FAILED", updated_at: new Date().toISOString() }).eq("id", order_id).eq("status", "PENDING");
       } else {
         console.error("[checkout/qris] pembatalan Snap gagal", JSON.stringify({ order_id, code: cancellation && !cancellation.success ? cancellation.code : "SNAP_TOKEN_MISSING" }));
+        const { error: resumeError } = await admin.from("orders").update({
+          gateway_reference: order_number,
+          gateway_method: "qris",
+          gateway_snap_redirect_url: snapRedirectUrl,
+          qris_expired_at: snapExpiredAt,
+          gateway_total_payment: snapTotalPayment,
+          updated_at: new Date().toISOString(),
+        }).eq("id", order_id).eq("status", "PENDING");
+        if (!resumeError) {
+          return NextResponse.json({ order_id, order_number, amount: snapTotalPayment ?? payableAmount, payment_method: "QRIS", gateway_method: "qris", payment_number: null, redirect_url: snapRedirectUrl, expired_at: snapExpiredAt, qris_image: null }, { status: 201 });
+        }
       }
     } else {
       await admin.from("orders").update({ status: "FAILED", updated_at: new Date().toISOString() }).eq("id", order_id).eq("status", "PENDING");
@@ -156,7 +171,7 @@ export async function POST(request: Request) {
       status_code: gateway?.statusCode ?? null,
       status_message: gateway?.statusMessage ?? null,
       response_body: gateway?.responseBody ?? null,
-      error: gateway ? null : String(gatewayError?.message || gatewayError),
+      error: gateway ? null : gatewayError instanceof Error ? gatewayError.name : "UNKNOWN",
     }));
     return NextResponse.json({ message: gateway?.customerMessage || "Gagal membuat kode QRIS. Silakan coba lagi." }, { status: 502 });
   }

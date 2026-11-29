@@ -41,7 +41,7 @@ export async function GET() {
             p_payment_method: topup.payment_method || 'qris',
             p_completed_at: detail.completed_at || new Date().toISOString(),
           });
-          if (error) console.error('[topup/history] konfirmasi gagal', JSON.stringify({ topup_id: topup.id, message: error.message }));
+          if (error) console.error('[topup/history] konfirmasi gagal', JSON.stringify({ topup_id: topup.id, code: error.code || 'CONFIRM_FAILED' }));
         } else if (['expired', 'canceled', 'cancelled', 'failed'].includes(detail.status)) {
           const status = detail.status === 'expired' ? 'EXPIRED' : detail.status === 'failed' ? 'REJECTED' : 'CANCELLED';
           await admin.from('topups').update({ status, updated_at: new Date().toISOString() })
@@ -60,11 +60,11 @@ export async function GET() {
   }
 
   const { data, error } = await supabase.from('topups')
-    .select('id,amount,admin_fee,payment_amount,status,provider_order_id,payment_method,payment_number,gateway_snap_redirect_url,gateway_fee,gateway_total_payment,expires_at,created_at,updated_at')
+    .select('id,amount,admin_fee,payment_amount,status,provider_order_id,payment_method,payment_number,gateway_snap_redirect_url,gateway_fee,gateway_total_payment,fee_snapshot,expires_at,created_at,updated_at')
     .eq('user_id', user.id)
     .order('created_at', { ascending: false })
     .limit(100);
-  if (error) return NextResponse.json({ message: error.message }, { status: 500 });
+  if (error) return NextResponse.json({ message: 'Riwayat Top Up belum dapat dimuat. Silakan coba lagi.' }, { status: 500 });
 
   const topups = (data || []).map((topup: any) => {
     const active = ACTIVE_STATUSES.includes(String(topup.status));
