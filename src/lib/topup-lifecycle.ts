@@ -2,10 +2,12 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import {
   GATEWAY_PROVIDER,
   GatewayError,
+  getGatewayConfigError,
   getGatewayEnvironment,
   getGatewayTransactionDetail,
   isGatewayEnvironmentForRedirectUrl,
   type GatewayTransactionStatus,
+  type MidtransError,
 } from "@/lib/midtrans";
 import { notifyUser } from "@/lib/notification-engine";
 
@@ -39,6 +41,31 @@ export type TopupProviderTransition = {
 };
 
 const TOPUP_LIFECYCLE_COLUMNS = "id,user_id,amount,payment_amount,status,provider,provider_order_id,provider_txn_id,payment_method,expires_at,paid_at,gateway_snap_redirect_url";
+const PROVIDER_STATUS_CACHE_MAX_ENTRIES = 500;
+const CACHED_GATEWAY_ERROR = Symbol("cachedGatewayError");
+type CachedGatewayError = GatewayError & { [CACHED_GATEWAY_ERROR]?: boolean };
+type ProviderStatusCacheEntry = {
+  expiresAt: number;
+  detail?: GatewayTransactionStatus;
+  error?: GatewayError;
+};
+const providerStatusCache = new Map<string, ProviderStatusCacheEntry>();
+
+function cacheProviderStatus(key: string, entry: ProviderStatusCacheEntry) {
+  const now = Date.now();
+  for (const [cachedKey, cached] of providerStatusCache) {
+    if (cached.expiresAt <= now) providerStatusCache.delete(cachedKey);
+  }
+  if (providerStatusCache.size >= PROVIDER_STATUS_CACHE_MAX_ENTRIES) {
+    const oldestKey = providerStatusCache.keys().next().value as string | undefined;
+    if (oldestKey) providerStatusCache.delete(oldestKey);
+  }
+  providerStatusCache.set(key, entry);
+}
+
+export function isCachedGatewayError(error: unknown) {
+  return error instanceof GatewayError && Boolean((error as CachedGatewayError)[CACHED_GATEWAY_ERROR]);
+}
 
 function isActive(status: string) {
   return (ACTIVE_TOPUP_STATUSES as readonly string[]).includes(status);
@@ -58,19 +85,43 @@ export function isGatewayNotFoundError(error: unknown) {
 export function isGatewayContactError(error: unknown) {
   if (!(error instanceof GatewayError)) return false;
   const code = error.httpStatus ?? error.statusCode;
-  return error.kind === "TIMEOUT" || error.kind === "UNREACHABLE" || error.code === "NOT_CONFIGURED" || error.code === "ENVIRONMENT_MISMATCH" || code === 401;
+  return error.kind === "TIMEOUT" || error.kind === "UNREACHABLE" ||
+    error.code === "NOT_CONFIGURED" || error.code === "AUTH_INVALID" ||
+    error.code === "ENVIRONMENT_MISMATCH" || error.code === "UPSTREAM_ERROR" ||
+    code === 401 || (code != null && code >= 500);
 }
 
-export function logTopupGatewayError(source: string, topup: Pick<TopupLifecycleRecord, "id" | "provider_order_id">, error: unknown) {
+export function logTopupGatewayError(
+  source: string,
+  topup: Pick<TopupLifecycleRecord, "id" | "provider_order_id">,
+  error: unknown
+) {
   const gateway = error instanceof GatewayError ? error : null;
-  console.error(`[topup/${source}] pemeriksaan layanan pembayaran gagal`, JSON.stringify({
+  const midtrans = error && typeof error === "object" && "success" in error && error.success === false
+    ? error as MidtransError
+    : null;
+  const httpStatus = gateway?.httpStatus ?? midtrans?.httpStatus ?? null;
+  const statusCode = gateway?.statusCode ?? midtrans?.statusCode ?? null;
+  const numericStatus = Number(statusCode ?? httpStatus);
+  const environment = gateway?.environment || getGatewayEnvironment();
+  const authFailure = gateway?.code === "AUTH_INVALID" || midtrans?.code === "AUTH_INVALID" || numericStatus === 401;
+  const upstreamFailure = gateway?.code === "UPSTREAM_ERROR" || midtrans?.code === "UPSTREAM_ERROR" ||
+    (Number.isFinite(numericStatus) && numericStatus >= 500);
+  console.error(JSON.stringify({
+    event: "TOPUP_GATEWAY_FAILURE",
+    source,
     topup_id: topup.id,
     order_id: topup.provider_order_id,
-    code: gateway?.code || (error instanceof Error ? error.name : "STATUS_CHECK_FAILED"),
-    http_status: gateway?.httpStatus ?? null,
-    status_code: gateway?.statusCode ?? null,
-    status_message: gateway?.statusMessage ?? null,
-    response_body: gateway?.responseBody ?? null,
+    code: gateway?.code || midtrans?.code || (error instanceof Error ? error.name : "STATUS_CHECK_FAILED"),
+    http_status: httpStatus,
+    status_code: statusCode,
+    status_message: gateway?.statusMessage ?? midtrans?.statusMessage ?? null,
+    environment,
+    hint: authFailure
+      ? "Kunci Midtrans atau MIDTRANS_IS_PRODUCTION tidak cocok dengan environment transaksi."
+      : upstreamFailure
+        ? "Layanan Midtrans gagal setelah retry terbatas."
+        : null,
   }));
 }
 
@@ -80,10 +131,20 @@ export async function getTopupLifecycleRecord(admin: AdminClient, id: string) {
 }
 
 export function assertTopupGatewayEnvironment(topup: TopupLifecycleRecord) {
+  const environment = getGatewayEnvironment();
+  const configError = getGatewayConfigError();
+  if (configError) {
+    throw new GatewayError("HTTP", {
+      code: configError.code,
+      environment,
+      statusMessage: configError.statusMessage || configError.message_debug,
+      customerMessage: configError.message_id,
+    });
+  }
   if (topup.gateway_snap_redirect_url && !isGatewayEnvironmentForRedirectUrl(topup.gateway_snap_redirect_url)) {
     throw new GatewayError("HTTP", {
       code: "ENVIRONMENT_MISMATCH",
-      environment: getGatewayEnvironment(),
+      environment,
       statusMessage: "Environment Snap tidak sama dengan environment saat transaksi dibuat.",
     });
   }
@@ -97,18 +158,46 @@ export function topupMatchesProvider(topup: TopupLifecycleRecord, detail: Gatewa
     (!topup.provider_txn_id || detail.txn_id === topup.provider_txn_id);
 }
 
-export async function getVerifiedTopupProviderDetail(topup: TopupLifecycleRecord) {
+export async function getVerifiedTopupProviderDetail(
+  topup: TopupLifecycleRecord,
+  options: { cacheTtlMs?: number; cacheScope?: string } = {}
+) {
   assertTopupGatewayEnvironment(topup);
   const lookupId = topup.provider_txn_id || topup.provider_order_id;
   if (!lookupId) throw new GatewayError("HTTP", { code: "PROVIDER_ID_MISSING" });
-  const detail = await getGatewayTransactionDetail(lookupId);
-  if (!topupMatchesProvider(topup, detail)) {
-    throw new GatewayError("HTTP", {
-      code: "PROVIDER_STATUS_MISMATCH",
-      statusMessage: "Order ID, transaction ID, atau nominal respons Midtrans tidak cocok.",
-    });
+  const cacheTtlMs = Math.max(0, Number(options.cacheTtlMs) || 0);
+  const cacheKey = cacheTtlMs > 0
+    ? `${getGatewayEnvironment()}:${topup.id}:${lookupId}:${options.cacheScope || "active"}`
+    : null;
+  if (cacheKey) {
+    const cached = providerStatusCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      if (cached.error) {
+        (cached.error as CachedGatewayError)[CACHED_GATEWAY_ERROR] = true;
+        throw cached.error;
+      }
+      if (cached.detail) return cached.detail;
+    }
+    if (cached) providerStatusCache.delete(cacheKey);
   }
-  return detail;
+
+  try {
+    const detail = await getGatewayTransactionDetail(lookupId);
+    if (!topupMatchesProvider(topup, detail)) {
+      throw new GatewayError("HTTP", {
+        code: "PROVIDER_STATUS_MISMATCH",
+        environment: getGatewayEnvironment(),
+        statusMessage: "Order ID, transaction ID, atau nominal respons Midtrans tidak cocok.",
+      });
+    }
+    if (cacheKey) cacheProviderStatus(cacheKey, { detail, expiresAt: Date.now() + cacheTtlMs });
+    return detail;
+  } catch (error) {
+    if (cacheKey && error instanceof GatewayError) {
+      cacheProviderStatus(cacheKey, { error, expiresAt: Date.now() + cacheTtlMs });
+    }
+    throw error;
+  }
 }
 
 async function notifyTopupExpired(topup: TopupLifecycleRecord) {
@@ -274,7 +363,7 @@ export async function applyVerifiedTopupProviderStatus(
 export async function syncTopupWithProvider(
   admin: AdminClient,
   topup: TopupLifecycleRecord,
-  options: { expireIfDue?: boolean; cancelIfMissing?: boolean; source?: string } = {}
+  options: { expireIfDue?: boolean; cancelIfMissing?: boolean; source?: string; cacheTtlMs?: number } = {}
 ): Promise<TopupProviderTransition> {
   const current = (await getTopupLifecycleRecord(admin, topup.id)) || topup;
   if (current.status === "APPROVED") {
@@ -296,7 +385,10 @@ export async function syncTopupWithProvider(
 
   let detail: GatewayTransactionStatus;
   try {
-    detail = await getVerifiedTopupProviderDetail(current);
+    detail = await getVerifiedTopupProviderDetail(current, {
+      cacheTtlMs: options.cacheTtlMs,
+      cacheScope: isDue(current) ? "due" : "active",
+    });
   } catch (error) {
     if (isGatewayNotFoundError(error) && isActive(current.status)) {
       if (options.cancelIfMissing) {
@@ -318,7 +410,7 @@ export async function syncTopupWithProvider(
 export async function syncActiveTopupsForUser(
   admin: AdminClient,
   userId: string,
-  options: { dueOnly?: boolean; source?: string; limit?: number } = {}
+  options: { dueOnly?: boolean; source?: string; limit?: number; cacheTtlMs?: number } = {}
 ) {
   let query = admin.from("topups")
     .select(TOPUP_LIFECYCLE_COLUMNS)
@@ -336,9 +428,10 @@ export async function syncActiveTopupsForUser(
       results.push(await syncTopupWithProvider(admin, topup, {
         expireIfDue: true,
         source: options.source || "lazy-check",
+        cacheTtlMs: options.cacheTtlMs,
       }));
     } catch (error) {
-      logTopupGatewayError(options.source || "lazy-check", topup, error);
+      if (!isCachedGatewayError(error)) logTopupGatewayError(options.source || "lazy-check", topup, error);
     }
   }
   return results;

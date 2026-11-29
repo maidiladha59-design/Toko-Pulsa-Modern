@@ -123,16 +123,10 @@ export async function POST(_: Request, { params }: { params: { id: string } }) {
       return NextResponse.json({ cancelled: cancelled.status === "CANCELLED", topup: cancelled });
     }
 
-    console.error("[topup/cancel] pembatalan Snap gagal", JSON.stringify({
-      topup_id: topup.id,
-      order_id: topup.provider_order_id,
-      code: cancellation.code,
-      http_status: cancellation.httpStatus,
-      status_code: cancellation.statusCode,
-      response_body: cancellation.responseBody,
-    }));
-    const contactFailure = ["TIMEOUT", "UNREACHABLE", "NOT_CONFIGURED", "ENVIRONMENT_MISMATCH"].includes(cancellation.code) ||
-      Number(cancellation.statusCode ?? cancellation.httpStatus) === 401;
+    logTopupGatewayError("cancel-snap", topup, cancellation);
+    const contactFailure = ["TIMEOUT", "UNREACHABLE", "NOT_CONFIGURED", "AUTH_INVALID", "ENVIRONMENT_MISMATCH", "UPSTREAM_ERROR"].includes(cancellation.code) ||
+      Number(cancellation.statusCode ?? cancellation.httpStatus) === 401 ||
+      Number(cancellation.statusCode ?? cancellation.httpStatus) >= 500;
     return NextResponse.json({
       message: contactFailure ? CONTACT_ERROR : "Pembayaran belum dapat dibatalkan. Coba lagi sebentar lagi.",
       retryable: true,

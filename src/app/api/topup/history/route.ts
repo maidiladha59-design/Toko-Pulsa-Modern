@@ -13,7 +13,7 @@ export async function GET() {
 
   if (isGatewayConfigured()) {
     const admin = createAdminClient();
-    await syncActiveTopupsForUser(admin, user.id, { source: "history" });
+    await syncActiveTopupsForUser(admin, user.id, { source: "history", cacheTtlMs: 45_000 });
   }
 
   const [{ data, error }, { data: wallet }] = await Promise.all([

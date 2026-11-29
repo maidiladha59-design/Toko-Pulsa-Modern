@@ -14,6 +14,8 @@ const NOMINALS = [10000, 20000, 50000, 100000, 200000, 500000];
 const ACTIVE_STATUSES = ["PENDING", "VERIFYING"];
 const TERMINAL_STATUSES = ["EXPIRED", "CANCELLED", "REJECTED"];
 const STATUS_CHECK_ERROR = "Gagal menghubungi layanan pembayaran, coba lagi";
+const TOPUP_HISTORY_POLL_MS = 30_000;
+const TOPUP_REQUEST_TIMEOUT_MS = 25_000;
 
 type Method = {
   provider_method: string;
@@ -291,17 +293,21 @@ function TopUpForm() {
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [preview, setPreview] = useState<PreviewState>({ status: "idle" });
+  const paymentRef = useRef<Payment | null>(payment);
+  paymentRef.current = payment;
   const statusCheckRef = useRef<Promise<void> | null>(null);
   const statusCheckIdRef = useRef<string | null>(null);
   const zeroStatusCheckRef = useRef<string | null>(null);
+  const historyPollRef = useRef(false);
   const cancelRef = useRef(false);
   const paymentId = payment?.id;
   const paymentActive = payment ? isActive(payment.status) : false;
+  const paymentCanPoll = paymentActive && !payment?.review_required;
   const countdownFinished = remaining === 0;
 
   async function fetchJson(url: string, options?: RequestInit): Promise<JsonResponse> {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 8000);
+    const timeout = setTimeout(() => controller.abort(), TOPUP_REQUEST_TIMEOUT_MS);
     try {
       const response = await fetch(url, { cache: "no-store", ...options, signal: controller.signal });
       return { ok: response.ok, data: await response.json().catch(() => null) };
@@ -526,25 +532,35 @@ function TopUpForm() {
   }, [checkPaymentStatus, countdownFinished, paymentActive, paymentId, statusError]);
 
   useEffect(() => {
-    if (!paymentId || !paymentActive || countdownFinished) return;
+    if (!paymentId || !paymentCanPoll || countdownFinished) return;
     const timer = setInterval(async () => {
-      const result = await fetchJson("/api/topup/history");
-      if (!result.ok) return;
-      applyServerClock(result.data?.server_time);
-      if (result.data.balance != null) setBalance(Number(result.data.balance));
-      const latest = (result.data.topups || []).find((row: any) => row.id === paymentId);
-      if (!latest) return;
-      const nextPayment = paymentFromRow(latest);
-      setPayment(nextPayment);
-      if (nextPayment.status === "APPROVED") {
-        setQr(null);
-        toast.show("Pembayaran berhasil. Saldo bertambah otomatis.", "success");
-      } else if (isTerminal(nextPayment.status)) {
-        setQr(null);
+      if (historyPollRef.current) return;
+      historyPollRef.current = true;
+      try {
+        const result = await fetchJson("/api/topup/history");
+        if (!result.ok) return;
+        applyServerClock(result.data?.server_time);
+        if (result.data.balance != null) setBalance(Number(result.data.balance));
+        const latest = (result.data.topups || []).find((row: any) => row.id === paymentId);
+        if (!latest) return;
+        const currentPayment = paymentRef.current;
+        if (!currentPayment || currentPayment.id !== paymentId || !isActive(currentPayment.status) || currentPayment.review_required) return;
+        const nextPayment = paymentFromRow(latest);
+        setPayment(nextPayment);
+        if (nextPayment.status === "APPROVED") {
+          setQr(null);
+          toast.show("Pembayaran berhasil. Saldo bertambah otomatis.", "success");
+        } else if (isTerminal(nextPayment.status) || nextPayment.review_required) {
+          setQr(null);
+        }
+      } catch {
+        return;
+      } finally {
+        historyPollRef.current = false;
       }
-    }, 4000);
+    }, TOPUP_HISTORY_POLL_MS);
     return () => clearInterval(timer);
-  }, [applyServerClock, countdownFinished, paymentActive, paymentId, paymentFromRow, toast]);
+  }, [applyServerClock, countdownFinished, paymentCanPoll, paymentId, paymentFromRow, toast]);
 
   const countdown = useMemo(() => {
     const seconds = Math.floor(remaining / 1000);

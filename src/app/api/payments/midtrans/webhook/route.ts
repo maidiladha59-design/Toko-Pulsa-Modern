@@ -1,10 +1,10 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { getGatewayTransactionDetail, isGatewayConfigured, verifyGatewayWebhookSignature, GATEWAY_PROVIDER, type GatewayError } from "@/lib/midtrans";
+import { getGatewayTransactionDetail, isGatewayConfigured, verifyGatewayWebhookSignature, GATEWAY_PROVIDER, GatewayError } from "@/lib/midtrans";
 import { fulfillPpobOrder } from "@/lib/ppob/fulfill";
 import { notifyUser } from "@/lib/notification-engine";
-import { applyVerifiedTopupProviderStatus, assertTopupGatewayEnvironment, type TopupLifecycleRecord } from "@/lib/topup-lifecycle";
+import { applyVerifiedTopupProviderStatus, assertTopupGatewayEnvironment, logTopupGatewayError, type TopupLifecycleRecord } from "@/lib/topup-lifecycle";
 
 const ACTIVE_STATUSES = ["PENDING", "VERIFYING"];
 const PAID_STATUSES = ["settlement", "capture"];
@@ -21,7 +21,8 @@ function logFailure(context: string, reference: { topup_id?: string; order_id?: 
     code: error ? errorCode(error) : null,
     http_status: gateway?.httpStatus ?? null,
     status_code: gateway?.statusCode ?? null,
-    response_body: gateway?.responseBody ?? null,
+    status_message: gateway?.statusMessage ?? null,
+    environment: gateway?.environment ?? null,
   }));
 }
 
@@ -242,7 +243,8 @@ export async function POST(request: Request) {
         processed_at: new Date().toISOString(),
       }).eq("id", eventId).eq("claim_token", claimToken).eq("status", "RECEIVED");
       if (eventError) throw eventError;
-      logFailure("MIDTRANS WEBHOOK ERROR", topup ? { topup_id: topup.id } : { order_id: order.id }, error);
+      if (topup && error instanceof GatewayError) logTopupGatewayError("webhook", topup, error);
+      else logFailure("MIDTRANS WEBHOOK ERROR", topup ? { topup_id: topup.id, order_id: order.id } : { order_id: order.id }, error);
       return NextResponse.json({ ok: false }, { status: 503 });
     }
   } catch (error) {

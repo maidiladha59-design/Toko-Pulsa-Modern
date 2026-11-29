@@ -16,6 +16,9 @@ export { GATEWAY_METHODS, isGatewayMethod };
 export type { GatewayMethod };
 
 const REQUEST_TIMEOUT_MS = 15000;
+const STATUS_REQUEST_TIMEOUT_MS = 6000;
+const STATUS_REQUEST_MAX_ATTEMPTS = 2;
+const STATUS_RETRY_DELAY_MS = 300;
 const DEFAULT_EXPIRY_MINUTES = 60;
 // Default kedaluwarsa Virtual Account Midtrans adalah 24 jam.
 const DEFAULT_VA_EXPIRY_MINUTES = 1440;
@@ -42,27 +45,39 @@ function keyEnvironment(key: string): "sandbox" | "production" | null {
   return null;
 }
 
+let lastEnvironmentWarning: string | null = null;
+
 function warnEnvironmentMismatch(cfg: MidtransConfig) {
   const selected = cfg.isProduction ? "production" : "sandbox";
   const serverEnvironment = keyEnvironment(cfg.serverKey);
   const clientEnvironment = keyEnvironment(cfg.clientKey);
-  if (serverEnvironment && serverEnvironment !== selected) {
-    console.warn(`[midtrans] Server Key dikenali sebagai ${serverEnvironment}, tetapi URL memakai ${selected}.`);
+  const mismatched = Boolean(
+    (serverEnvironment && serverEnvironment !== selected) ||
+    (clientEnvironment && clientEnvironment !== selected) ||
+    (serverEnvironment && clientEnvironment && serverEnvironment !== clientEnvironment)
+  );
+  if (!mismatched) {
+    lastEnvironmentWarning = null;
+    return;
   }
-  if (clientEnvironment && clientEnvironment !== selected) {
-    console.warn(`[midtrans] Client Key dikenali sebagai ${clientEnvironment}, tetapi URL memakai ${selected}.`);
-  }
-  if (serverEnvironment && clientEnvironment && serverEnvironment !== clientEnvironment) {
-    console.warn("[midtrans] Server Key dan Client Key berasal dari environment yang berbeda.");
-  }
+  const signature = `${selected}:${serverEnvironment || "unknown"}:${clientEnvironment || "unknown"}`;
+  if (signature === lastEnvironmentWarning) return;
+  lastEnvironmentWarning = signature;
+  console.warn(`[midtrans] environment tidak konsisten ${JSON.stringify({
+    selected,
+    server_key_environment: serverEnvironment,
+    client_key_environment: clientEnvironment,
+  })}`);
 }
 
 function readConfig(): MidtransConfig {
   const serverKey = String(process.env.MIDTRANS_SERVER_KEY || "").trim();
   const clientKey = String(process.env.MIDTRANS_CLIENT_KEY || "").trim();
-  const isProduction = ["true", "1", "yes"].includes(
-    String(process.env.MIDTRANS_IS_PRODUCTION || "").trim().toLowerCase()
-  );
+  const productionSetting = String(process.env.MIDTRANS_IS_PRODUCTION || "").trim().toLowerCase();
+  const hasProductionSetting = ["true", "1", "yes", "false", "0", "no"].includes(productionSetting);
+  const isProduction = hasProductionSetting
+    ? ["true", "1", "yes"].includes(productionSetting)
+    : keyEnvironment(serverKey) === "production";
   const cfg = {
     serverKey,
     clientKey,
@@ -137,6 +152,7 @@ export type MidtransError = {
   code: string;
   message_id: string;
   message_debug: string;
+  statusMessage: string | null;
   httpStatus: number | null;
   statusCode: number | null;
   responseBody: string | null;
@@ -164,6 +180,7 @@ const FRIENDLY: Record<string, FriendlyError> = {
   RATE_LIMITED: { code: "RATE_LIMITED", message_id: "Terlalu banyak permintaan. Mohon tunggu sebentar lalu coba lagi." },
   DENIED: { code: "DENIED", message_id: "Pembayaran ditolak oleh penyedia pembayaran." },
   INVALID_RESPONSE: { code: "INVALID_RESPONSE", message_id: "Respons penyedia pembayaran tidak dikenal. Silakan coba lagi." },
+  UPSTREAM_ERROR: { code: "UPSTREAM_ERROR", message_id: "Layanan pembayaran sedang bermasalah. Silakan coba lagi." },
   REJECTED: { code: "REJECTED", message_id: "Permintaan pembayaran ditolak, coba metode lain." },
 };
 
@@ -187,7 +204,7 @@ function friendlyError(key: string): FriendlyError {
 function buildError(
   key: string,
   debug: string,
-  detail: { httpStatus?: number | null; statusCode?: number | null; responseBody?: string | null } = {}
+  detail: { httpStatus?: number | null; statusCode?: number | null; statusMessage?: string | null; responseBody?: string | null } = {}
 ): MidtransError {
   const friendly = friendlyError(key);
   return {
@@ -195,10 +212,28 @@ function buildError(
     code: friendly.code,
     message_id: friendly.message_id,
     message_debug: debug,
+    statusMessage: detail.statusMessage ?? null,
     httpStatus: detail.httpStatus ?? null,
     statusCode: detail.statusCode ?? null,
     responseBody: detail.responseBody ?? null,
   };
+}
+
+export function getGatewayConfigError(): MidtransError | null {
+  const cfg = readConfig();
+  const selected = cfg.isProduction ? "production" : "sandbox";
+  const serverEnvironment = keyEnvironment(cfg.serverKey);
+  const clientEnvironment = keyEnvironment(cfg.clientKey);
+  if (serverEnvironment && serverEnvironment !== selected) {
+    return buildError("AUTH_INVALID", `Server Key ${serverEnvironment} tidak cocok dengan environment ${selected}.`);
+  }
+  if (clientEnvironment && clientEnvironment !== selected) {
+    return buildError("AUTH_INVALID", `Client Key ${clientEnvironment} tidak cocok dengan environment ${selected}.`);
+  }
+  if (serverEnvironment && clientEnvironment && serverEnvironment !== clientEnvironment) {
+    return buildError("AUTH_INVALID", "Server Key dan Client Key berasal dari environment yang berbeda.");
+  }
+  return null;
 }
 
 // =========================================================
@@ -213,13 +248,13 @@ function basicAuth(cfg: MidtransConfig) {
 async function rawRequest(
   url: string,
   cfg: MidtransConfig,
-  init: { method?: "GET" | "POST"; body?: unknown; accept?: string; idempotencyKey?: string } = {}
+  init: { method?: "GET" | "POST"; body?: unknown; accept?: string; idempotencyKey?: string; timeoutMs?: number } = {}
 ) {
   try {
     return await fetch(url, {
       method: init.method || "GET",
       cache: "no-store",
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      signal: AbortSignal.timeout(init.timeoutMs ?? REQUEST_TIMEOUT_MS),
       headers: {
         Accept: init.accept || "application/json",
         Authorization: basicAuth(cfg),
@@ -288,6 +323,11 @@ function redactResponseBody(bodyText: string): string | null {
   }
 }
 
+function providerStatusMessage(parsed: ParsedResponse) {
+  const value = parsed.json?.status_message;
+  return value == null ? null : redactSensitiveText(String(value)).slice(0, 500);
+}
+
 // Rangkum detail teknis dari respons Midtrans untuk message_debug.
 // Tidak memuat kredensial dan tidak memuat data pribadi pelanggan.
 function debugSummary(context: string, parsed: ParsedResponse, extra?: string) {
@@ -321,6 +361,8 @@ export async function createSnapTransaction(
 ): Promise<MidtransResult<MidtransSnapResponse>> {
   const cfg = readConfig();
   if (!cfg.serverKey) return buildError("NOT_CONFIGURED", "server key belum diset");
+  const configError = getGatewayConfigError();
+  if (configError) return configError;
 
   const orderId = String(request.orderId || "").trim();
   const grossAmount = Math.round(Number(request.grossAmount));
@@ -403,6 +445,7 @@ export async function createSnapTransaction(
     return buildError(key, debugSummary(`Snap ${definition.snap_channel}`, parsed), {
       httpStatus: parsed.httpStatus,
       statusCode: numericBodyCode,
+      statusMessage: providerStatusMessage(parsed),
       responseBody: redactResponseBody(parsed.bodyText),
     });
   }
@@ -419,6 +462,7 @@ export async function createSnapTransaction(
   if (!token || !validRedirect) {
     return buildError("INVALID_RESPONSE", debugSummary("Snap tanpa token atau redirect_url valid", parsed), {
       httpStatus: parsed.httpStatus,
+      statusMessage: providerStatusMessage(parsed),
       responseBody: redactResponseBody(parsed.bodyText),
     });
   }
@@ -430,6 +474,8 @@ export async function cancelSnapTransaction(
 ): Promise<MidtransResult<Record<string, unknown>>> {
   const cfg = readConfig();
   if (!cfg.serverKey) return buildError("NOT_CONFIGURED", "server key belum diset");
+  const configError = getGatewayConfigError();
+  if (configError) return configError;
   const token = String(snapToken || "").trim();
   if (!token) return buildError("VALIDATION", "token Snap kosong");
 
@@ -448,9 +494,13 @@ export async function cancelSnapTransaction(
   const bodyStatusCode = Number(parsed.json?.status_code);
   const numericBodyCode = Number.isFinite(bodyStatusCode) ? bodyStatusCode : null;
   if (!parsed.httpStatus || parsed.httpStatus < 200 || parsed.httpStatus >= 300 || (numericBodyCode !== null && numericBodyCode >= 400)) {
-    return buildError(STATUS_CODE_KEY[numericBodyCode ?? parsed.httpStatus ?? -1] || "REJECTED", debugSummary("Snap cancel", parsed), {
+    const key = parsed.httpStatus >= 500
+      ? "UPSTREAM_ERROR"
+      : STATUS_CODE_KEY[numericBodyCode ?? parsed.httpStatus ?? -1] || "REJECTED";
+    return buildError(key, debugSummary("Snap cancel", parsed), {
       httpStatus: parsed.httpStatus,
       statusCode: numericBodyCode,
+      statusMessage: providerStatusMessage(parsed),
       responseBody: redactResponseBody(parsed.bodyText),
     });
   }
@@ -473,41 +523,64 @@ export function getSnapTokenFromRedirectUrl(redirectUrl: string) {
 export async function getTransactionStatus(id: string): Promise<MidtransResult<MidtransStatusResponse>> {
   const cfg = readConfig();
   if (!cfg.serverKey) return buildError("NOT_CONFIGURED", "server key belum diset");
+  const configError = getGatewayConfigError();
+  if (configError) return configError;
 
   const txnId = String(id || "").trim();
   if (!txnId) return buildError("VALIDATION", "id transaksi kosong");
 
-  let parsed: ParsedResponse;
-  try {
-    const res = await rawRequest(`${cfg.baseUrl}/v2/${encodeURIComponent(txnId)}/status`, cfg, { method: "GET" });
-    parsed = await parseResponse(res);
-  } catch (error: any) {
-    const err = error as MidtransError;
-    if (err && err.success === false) return err;
-    return buildError("UNREACHABLE", "status gagal dijalankan");
+  for (let attempt = 1; attempt <= STATUS_REQUEST_MAX_ATTEMPTS; attempt += 1) {
+    let parsed: ParsedResponse;
+    try {
+      const res = await rawRequest(`${cfg.baseUrl}/v2/${encodeURIComponent(txnId)}/status`, cfg, {
+        method: "GET",
+        timeoutMs: STATUS_REQUEST_TIMEOUT_MS,
+      });
+      parsed = await parseResponse(res);
+    } catch (error: any) {
+      const err = error as MidtransError;
+      const retryable = err?.success === false && ["TIMEOUT", "UNREACHABLE"].includes(err.code);
+      if (retryable && attempt < STATUS_REQUEST_MAX_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, STATUS_RETRY_DELAY_MS));
+        continue;
+      }
+      if (err && err.success === false) return err;
+      return buildError("UNREACHABLE", "status gagal dijalankan");
+    }
+
+    if (parsed.httpStatus >= 500 && attempt < STATUS_REQUEST_MAX_ATTEMPTS) {
+      await new Promise((resolve) => setTimeout(resolve, STATUS_RETRY_DELAY_MS));
+      continue;
+    }
+
+    const bodyStatusCode = Number(parsed.json?.status_code);
+    const numericBodyCode = Number.isFinite(bodyStatusCode) ? bodyStatusCode : null;
+    // 404 = transaksi tidak ditemukan di Midtrans (salah id / belum pernah dibuat).
+    // 407/410 dipertahankan sebagai data (perilaku lama Get Status) lalu dinormalisasi
+    // statusnya di mapMidtransStatus.
+    const failed = parsed.httpStatus === 404 || (numericBodyCode !== null && numericBodyCode >= 400 && ![407, 410].includes(numericBodyCode));
+    if (failed) {
+      const key = parsed.httpStatus >= 500
+        ? "UPSTREAM_ERROR"
+        : STATUS_CODE_KEY[numericBodyCode ?? parsed.httpStatus] || "REJECTED";
+      return buildError(key, debugSummary("status", parsed), {
+        httpStatus: parsed.httpStatus,
+        statusCode: numericBodyCode,
+        statusMessage: providerStatusMessage(parsed),
+        responseBody: redactResponseBody(parsed.bodyText),
+      });
+    }
+    if (!parsed.json) {
+      return buildError("INVALID_RESPONSE", debugSummary("status bukan JSON valid", parsed), {
+        httpStatus: parsed.httpStatus,
+        statusMessage: providerStatusMessage(parsed),
+        responseBody: redactResponseBody(parsed.bodyText),
+      });
+    }
+    return { success: true, data: parsed.json as MidtransStatusResponse };
   }
 
-  const bodyStatusCode = Number(parsed.json?.status_code);
-  const numericBodyCode = Number.isFinite(bodyStatusCode) ? bodyStatusCode : null;
-  // 404 = transaksi tidak ditemukan di Midtrans (salah id / belum pernah dibuat).
-  // 407/410 dipertahankan sebagai data (perilaku lama Get Status) lalu dinormalisasi
-  // statusnya di mapMidtransStatus.
-  const failed = parsed.httpStatus === 404 || (numericBodyCode !== null && numericBodyCode >= 400 && ![407, 410].includes(numericBodyCode));
-  if (failed) {
-    const key = STATUS_CODE_KEY[numericBodyCode ?? parsed.httpStatus] || "REJECTED";
-    return buildError(key, debugSummary("status", parsed), {
-      httpStatus: parsed.httpStatus,
-      statusCode: numericBodyCode,
-      responseBody: redactResponseBody(parsed.bodyText),
-    });
-  }
-  if (!parsed.json) {
-    return buildError("INVALID_RESPONSE", debugSummary("status bukan JSON valid", parsed), {
-      httpStatus: parsed.httpStatus,
-      responseBody: redactResponseBody(parsed.bodyText),
-    });
-  }
-  return { success: true, data: parsed.json as MidtransStatusResponse };
+  return buildError("UPSTREAM_ERROR", "status gagal setelah retry terbatas");
 }
 
 // =========================================================
@@ -630,13 +703,13 @@ function bridgeError(
     customerMessage?: string | null;
   } = {}
 ): GatewayError {
-  if (error.code === "TIMEOUT") return new GatewayError("TIMEOUT", { ...context, code: error.code, customerMessage: error.message_id });
-  if (error.code === "UNREACHABLE") return new GatewayError("UNREACHABLE", { ...context, code: error.code, customerMessage: error.message_id });
+  if (error.code === "TIMEOUT") return new GatewayError("TIMEOUT", { ...context, code: error.code, statusMessage: error.statusMessage || error.message_debug, customerMessage: error.message_id });
+  if (error.code === "UNREACHABLE") return new GatewayError("UNREACHABLE", { ...context, code: error.code, statusMessage: error.statusMessage || error.message_debug, customerMessage: error.message_id });
   return new GatewayError("HTTP", {
     code: error.code,
     httpStatus: error.httpStatus,
     statusCode: error.statusCode,
-    statusMessage: error.message_debug,
+    statusMessage: error.statusMessage || error.message_debug,
     responseBody: error.responseBody,
     ...context,
     customerMessage: error.message_id,

@@ -1,8 +1,8 @@
 import { NextResponse } from 'next/server';
 import { createAdminClient } from '@/lib/supabase/admin';
-import { getGatewayTransactionDetail, isGatewayConfigured, GATEWAY_PROVIDER } from '@/lib/midtrans';
+import { getGatewayTransactionDetail, isGatewayConfigured, GATEWAY_PROVIDER, GatewayError, type GatewayTransactionStatus } from '@/lib/midtrans';
 import { fulfillPpobOrder } from '@/lib/ppob/fulfill';
-import { applyVerifiedTopupProviderStatus, assertTopupGatewayEnvironment, type TopupLifecycleRecord } from '@/lib/topup-lifecycle';
+import { applyVerifiedTopupProviderStatus, assertTopupGatewayEnvironment, isGatewayNotFoundError, logTopupGatewayError, markTopupExpired, type TopupLifecycleRecord } from '@/lib/topup-lifecycle';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -39,9 +39,18 @@ export async function GET(request: Request) {
       if (isGatewayConfigured() && lookupId && !topup.paid_at && payableTopupStatuses.includes(topup.status)) {
         assertTopupGatewayEnvironment(topup as TopupLifecycleRecord);
       }
-      const provider = isGatewayConfigured() && lookupId && !topup.paid_at && payableTopupStatuses.includes(topup.status)
-        ? await getGatewayTransactionDetail(lookupId)
-        : null;
+      let provider: GatewayTransactionStatus | null = null;
+      if (isGatewayConfigured() && lookupId && !topup.paid_at && payableTopupStatuses.includes(topup.status)) {
+        assertTopupGatewayEnvironment(topup as TopupLifecycleRecord);
+        try {
+          provider = await getGatewayTransactionDetail(lookupId);
+        } catch (error) {
+          if (!isGatewayNotFoundError(error)) throw error;
+          if (activeStatuses.includes(topup.status) && topup.expires_at && new Date(topup.expires_at).getTime() <= Date.now()) {
+            await markTopupExpired(admin, topup as TopupLifecycleRecord);
+          }
+        }
+      }
       let internalStatus = topup.status;
 
       if (provider) {
@@ -84,6 +93,7 @@ export async function GET(request: Request) {
         checked.push({ type: 'TOPUP', id: topup.id, state: internal?.state });
       }
     } catch (error: unknown) {
+      if (error instanceof GatewayError) logTopupGatewayError('reconciliation-cron', topup as TopupLifecycleRecord, error);
       errors.push({ type: 'TOPUP', id: topup.id, message: errorCode(error) });
     }
   }
