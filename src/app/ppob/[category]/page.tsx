@@ -53,6 +53,9 @@ const CONFIG: Record<string, { title: string; desc: string; icon: string }> = {
 };
 
 export default async function PPOBCategoryPage({ params }: { params: { category: string } }) {
+  const config = CONFIG[params.category];
+  if (!config) notFound();
+
   const supabase = createClient();
   const PAGE_SIZE = 1000;
   const rows: any[] = [];
