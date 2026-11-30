@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { getPrepaidPriceList } from "@/lib/ppob/digiflazz";
+import { digiflazzPriceListCacheAgeMs, readDigiflazzPriceListCache } from "@/lib/ppob/digiflazz";
 
 async function guard() {
   const supabase = createClient();
@@ -37,9 +37,23 @@ export async function POST() {
   if ("response" in auth) return auth.response;
   const started = Date.now();
   try {
-    const result = await getPrepaidPriceList();
-    const count = Array.isArray(result.data) ? result.data.length : 0;
-    return NextResponse.json({ ok: true, provider: "digiflazz", latencyMs: Date.now() - started, prepaidSkuCount: count, checkedAt: new Date().toISOString() });
+    const cache = await readDigiflazzPriceListCache(createAdminClient());
+    if (!cache?.prepaid) {
+      return NextResponse.json({ ok: false, provider: "digiflazz", latencyMs: Date.now() - started, message: "Cache pricelist belum tersedia. Jalankan Sync PPOB terlebih dahulu." }, { status: 502 });
+    }
+    const count = cache.prepaid.items.length;
+    const cacheAgeMs = digiflazzPriceListCacheAgeMs(cache, "prepaid");
+    return NextResponse.json({
+      ok: true,
+      provider: "digiflazz",
+      latencyMs: Date.now() - started,
+      prepaidSkuCount: count,
+      cacheAgeMs,
+      fetchedAt: cache.prepaid.fetched_at,
+      stale: cacheAgeMs == null || cacheAgeMs > 300_000,
+      source: "cache",
+      checkedAt: new Date().toISOString(),
+    });
   } catch (error: any) {
     return NextResponse.json({ ok: false, provider: "digiflazz", latencyMs: Date.now() - started, message: error?.message || "Provider check gagal." }, { status: 502 });
   }

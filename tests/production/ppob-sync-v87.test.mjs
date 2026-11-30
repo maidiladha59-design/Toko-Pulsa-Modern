@@ -11,8 +11,9 @@ test('v87 sinkronisasi memproses seluruh respons prepaid dan pasca tanpa dipoton
   assert.match(route, /getPostpaidPriceList\(\)/);
   assert.match(route, /serviceKind: "prepaid"/);
   assert.match(route, /serviceKind: "postpaid"/);
-  // Respons bukan array tidak boleh dianggap "0 SKU" (kegagalan provider terlihat jelas).
-  assert.match(route, /Array\.isArray\(prepaid\?\.data\)/);
+  // Pasca tanpa produk bernilai null dan valid sebagai daftar kosong; prepaid tetap harus array.
+  assert.match(route, /result\?\.data === null && cmd === "postpaid"/);
+  assert.match(route, /Array\.isArray\(result\?\.data\)/);
   assert.match(route, /DIGIFLAZZ_RESPONSE_INVALID/);
   // Tidak ada pemotongan data provider (slice/limit/take pada array hasil).
   assert.doesNotMatch(route, /\.(data|rows|prepared)\.slice\(/);
@@ -39,7 +40,7 @@ test('v87 setiap SKU yang dilewati tercatat alasannya + kategori fallback dihitu
   for (const reason of ['invalid_data', 'price_zero', 'duplicate_sku', 'slug_collision', 'product_upsert_error', 'service_upsert_error']) {
     assert.ok(route.includes(`"${reason}"`), `alasan skip ${reason} harus ada`);
   }
-  assert.match(route, /function skip\(reason: SkipReason, sku: string\)/);
+  assert.match(route, /function skip\(diagnostic: CommandDiagnostic, reason: SkipReason, sku: string/);
   assert.match(route, /skippedSamples/);
   // Kategori tidak dikenal tetap disimpan (fallback), tidak dibuang diam-diam.
   assert.match(route, /const FALLBACK_CATEGORY = "tagihan-lainnya";/);
@@ -100,4 +101,40 @@ test('v87 halaman admin menampilkan ringkasan masuk vs dilewati beserta alasan',
   assert.match(page, /SKU tersimpan \(\$\{data\.created\} baru, \$\{data\.updated\} diperbarui\), \$\{data\.skipped\} dilewati/);
   // Kegagalan parsial menampilkan berapa banyak sudah diproses.
   assert.match(page, /SKU diproses sebelum gagal/);
+});
+
+test('v112 sync independen per command, cache 5 menit, dan durasi Vercel ditingkatkan', () => {
+  const route = read('src/app/api/admin/ppob/pricelist/route.ts');
+  const client = read('src/lib/ppob/digiflazz.ts');
+  assert.match(route, /export const maxDuration = 300;/);
+  assert.match(route, /const PRICE_LIST_CACHE_TTL_MS = 300_000;/);
+  assert.match(route, /readDigiflazzPriceListCache/);
+  assert.match(route, /commandResults\[cmd\] = await loadCommand\(cmd\)/);
+  assert.match(route, /diagnostic\.source = "stale_cache"/);
+  assert.match(route, /status: rateLimited \? 429 : 502/);
+  assert.match(client, /rc === '83'/);
+  assert.match(client, /DIGIFLAZZ_RATE_LIMITED/);
+  assert.match(client, /readDigiflazzPriceListCache/);
+});
+
+test('v112 produk gangguan tersimpan nonaktif dan setiap discard memiliki diagnostik', () => {
+  const route = read('src/app/api/admin/ppob/pricelist/route.ts');
+  assert.match(route, /price_zero_stored_inactive/);
+  assert.match(route, /const activeFromProvider = buyerActive && sellerActive/);
+  assert.match(route, /provider_active: activeFromProvider/);
+  assert.match(route, /is_active: activate \? activeFromProvider : false/);
+  assert.match(route, /DIGIFLAZZ_SYNC_DIAGNOSTIC/);
+  assert.match(route, /DIGIFLAZZ_SYNC_SKIP/);
+  assert.match(route, /skipped_products/);
+  assert.match(route, /brand_filter_discarded: 0/);
+  assert.doesNotMatch(route, /\.delete\(\)/);
+});
+
+test('v112 health dan cron memakai cache agar tidak menghabiskan kuota pricelist', () => {
+  const cron = read('src/app/api/monitoring/cron/route.ts');
+  const health = read('src/app/api/admin/ppob/health/route.ts');
+  assert.match(cron, /readDigiflazzPriceListCache/);
+  assert.doesNotMatch(cron, /getPrepaidPriceList/);
+  assert.match(health, /readDigiflazzPriceListCache/);
+  assert.doesNotMatch(health, /getPrepaidPriceList/);
 });
