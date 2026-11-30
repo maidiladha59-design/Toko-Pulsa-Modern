@@ -40,18 +40,26 @@ const PRICE_LIST_CACHE_TTL_MS = 300_000;
 type ServiceKind = "prepaid" | "postpaid";
 type SkipReason =
   | "invalid_data"
-  | "price_zero"
   | "duplicate_sku"
-  | "slug_collision"
   | "product_upsert_error"
   | "service_upsert_error";
-const SKIP_REASONS: SkipReason[] = ["invalid_data", "price_zero", "duplicate_sku", "slug_collision", "product_upsert_error", "service_upsert_error"];
+const SKIP_REASONS: SkipReason[] = ["invalid_data", "duplicate_sku", "product_upsert_error", "service_upsert_error"];
 
 const UPSERT_BATCH = 250;
 const SELECT_PAGE = 1000;
-const SAMPLE_LIMIT = 15;
+const SAMPLE_LIMIT = 30;
 
-type BrandDiagnostic = { raw: number; saved: number; inactive: number; skipped: number };
+type BrandDiagnostic = { raw: number; saved: number; active: number; inactive: number; skipped: number };
+type BrandDbComparison = {
+  brand: string;
+  digiflazz_raw: number;
+  digiflazz_active: number;
+  digiflazz_inactive: number;
+  skipped: number;
+  db_total: number;
+  db_active: number;
+  db_inactive: number;
+};
 type SkippedProduct = {
   sku: string;
   reason: SkipReason;
@@ -59,6 +67,7 @@ type SkippedProduct = {
   category: string | null;
   buyer_product_status: boolean | null;
   seller_product_status: boolean | null;
+  detail?: string;
 };
 type CommandDiagnostic = {
   cmd: ServiceKind;
@@ -93,6 +102,7 @@ type PreparedRow = {
   serviceKind: ServiceKind;
   brand: string;
   providerActive: boolean;
+  rawRow: ProviderRow;
   product: Record<string, unknown>;
   service: Record<string, unknown>;
 };
@@ -102,44 +112,56 @@ function slugify(value: string) {
 }
 
 function normalizeCategory(row: ProviderRow, serviceKind: ServiceKind) {
-  const raw = `${row.category || ""} ${row.brand || ""} ${row.product_name || ""}`.toLowerCase().trim();
+  const catLower = String(row.category || "").toLowerCase().trim();
+  const raw = `${catLower} ${row.brand || ""} ${row.product_name || ""}`.toLowerCase().trim();
   const c = slugify(row.category || "");
 
   const exact: Array<[RegExp, string]> = [
     [/china[ _-]*top.?up/, "china-topup"], [/malaysia[ _-]*top.?up/, "malaysia-topup"], [/philippines[ _-]*top.?up/, "philippines-topup"],
     [/singapore[ _-]*top.?up/, "singapore-topup"], [/thailand[ _-]*top.?up/, "thailand-topup"], [/vietnam[ _-]*top.?up/, "vietnam-topup"],
     [/paket\s*sms|sms.*telp|sms.*telepon|telp.*sms/, "sms-telpon"], [/aktivasi.*voucher/, "aktivasi-voucher"], [/masa.*aktif/, "masa-aktif"],
-    [/bundling/, "bundling"], [/aktivasi.*perdana/, "aktivasi-perdana"], [/media\s*sosial|social\s*media/, "media-sosial"], [/hotel/, "hotel"],
+    [/\bbundling\b/, "bundling"], [/aktivasi.*perdana/, "aktivasi-perdana"], [/media\s*sosial|social\s*media/, "media-sosial"], [/\bhotel\b/, "hotel"],
     [/telkomsel.*omni|omni.*telkomsel/, "telkomsel-omni"], [/indosat.*only4u|only4u/, "indosat-only4u"], [/tri.*cuanmax|cuanmax/, "tri-cuanmax"],
-    [/xl.*axis.*cuanku|axis.*cuanku|cuanku/, "xl-axis-cuanku"], [/by[._-]?u/, "byu"],
+    [/xl.*axis.*cuanku|axis.*cuanku|cuanku/, "xl-axis-cuanku"], [/\bby[._-]?u\b/, "byu"],
   ];
   for (const [pattern, slug] of exact) if (pattern.test(raw)) return slug;
 
   if (serviceKind === "postpaid") {
     if (/pln.*(nontaglis|non.?taglis)/.test(raw)) return "pln-nontaglis";
-    if (/pln|listrik/.test(raw)) return "pln-pascabayar";
-    if (/pdam|air minum|air daerah/.test(raw)) return "pdam";
+    if (/\bpln\b|listrik/.test(raw)) return "pln-pascabayar";
+    if (/\bpdam\b|air minum|air daerah/.test(raw)) return "pdam";
     if (/bpjs.*kesehatan/.test(raw)) return "bpjs-kesehatan";
     if (/bpjs.*ketenagakerjaan|ketenagakerjaan/.test(raw)) return "bpjs-ketenagakerjaan";
     if (/multifinance|finance|kredit|cicilan/.test(raw)) return "multifinance";
-    if (/gas.*negara|pgas|perusahaan gas/.test(raw)) return "gas-negara";
-    if (/tv|vision|transvision|mnc play|k-vision|nex parabola/.test(raw)) return "tv-pascabayar";
+    if (/gas.*negara|\bpgas\b|perusahaan gas/.test(raw)) return "gas-negara";
+    if (/\btv\b|vision|transvision|mnc play|k-vision|nex parabola/.test(raw)) return "tv-pascabayar";
     if (/samsat|pajak kendaraan|kendaraan bermotor/.test(raw)) return "samsat";
-    if (/pbb|pajak bumi|pajak daerah/.test(raw)) return "pbb";
+    if (/\bpbb\b|pajak bumi|pajak daerah/.test(raw)) return "pbb";
     if (/internet|indihome|wifi|myrepublic|cbn|first media|iconnet/.test(raw)) return "internet-pascabayar";
-    if (/telepon|hp|telkom|indosat|xl|tri|smartfren|axis|byu/.test(raw)) return "hp-pascabayar";
+    if (/telepon|\bhp\b|telkom|indosat|\bxl\b|\btri\b|smartfren|axis|byu/.test(raw)) return "hp-pascabayar";
     return FALLBACK_CATEGORY;
   }
 
+  // Prioritaskan category resmi dari Digiflazz terlebih dahulu agar nama produk tidak memindahkan kategori
+  if (c === "pulsa" || /\bpulsa\b/.test(catLower)) return "pulsa";
+  if (c === "data" || c === "paket-data" || /\bdata\b|\binternet\b|\bkuota\b/.test(catLower)) return "paket-data";
+  if (c === "games" || c === "game" || /\bgame\b|\bgames\b/.test(catLower)) return "top-up-game";
+  if (c === "e-money" || c === "ewallet" || c === "e-wallet" || /e-?money|e-?wallet/.test(catLower)) return "e-wallet";
+  if (c === "pln" || /\bpln\b|\blistrik\b|\btoken\b/.test(catLower)) return "pln";
   if (/voucher/.test(c) && !/aktivasi/.test(raw)) return "voucher";
-  if (/streaming|netflix|spotify|viu|vidio|disney|youtube premium/.test(raw)) return "streaming";
-  if (/tv|k-vision|nex parabola|transvision/.test(raw)) return "tv";
-  if (/gas/.test(raw)) return "gas";
-  if (/pln|listrik|token/.test(raw)) return "pln";
-  if (/game|games|mobile legends|mlbb|free fire|pubg|valorant|steam|garena|genshin/.test(raw)) return "top-up-game";
-  if (/e-money|e money|ewallet|e-wallet|ovo|dana|gopay|shopeepay|linkaja|brizzi|tapcash|mandiri e/.test(raw)) return "e-wallet";
-  if (/data|internet|kuota|axis bronet|indosat freedom|telkomsel combo|byu|tri happy/.test(raw)) return "paket-data";
-  if (/pulsa|regular|reguler|transfer pulsa/.test(raw)) return "pulsa";
+  if (/streaming/.test(catLower)) return "streaming";
+  if (/\btv\b/.test(catLower)) return "tv";
+  if (/\bgas\b/.test(catLower)) return "gas";
+
+  // Fallback heuristik menggunakan word boundary yang aman
+  if (/streaming|netflix|spotify|\bviu\b|vidio|disney|youtube premium/.test(raw)) return "streaming";
+  if (/\btv\b|k-vision|nex parabola|transvision/.test(raw)) return "tv";
+  if (/\bgas\b/.test(raw)) return "gas";
+  if (/\bpln\b|listrik|token/.test(raw)) return "pln";
+  if (/\bgame\b|\bgames\b|mobile legends|\bmlbb\b|free fire|\bpubg\b|valorant|steam|garena|genshin/.test(raw)) return "top-up-game";
+  if (/e-?money|e-?wallet|\bovo\b|\bdana\b|\bgopay\b|shopeepay|linkaja|brizzi|tapcash|mandiri e/.test(raw)) return "e-wallet";
+  if (/\bdata\b|internet|kuota|axis bronet|indosat freedom|telkomsel combo|\bbyu\b|tri happy/.test(raw)) return "paket-data";
+  if (/\bpulsa\b|regular|reguler|transfer pulsa/.test(raw)) return "pulsa";
   if (/china|malaysia|philippines|singapore|thailand|vietnam/.test(c)) {
     if (/china/.test(c)) return "china-topup";
     if (/malaysia/.test(c)) return "malaysia-topup";
@@ -189,13 +211,13 @@ function emptyDiagnostic(cmd: ServiceKind): CommandDiagnostic {
   };
 }
 
-function brandKey(row: ProviderRow) {
-  return String(row.brand || "UNKNOWN").toUpperCase();
+function brandKey(row?: ProviderRow | null) {
+  return String(row?.brand || "UNKNOWN").trim().toUpperCase() || "UNKNOWN";
 }
 
 function bumpBrand(diagnostic: CommandDiagnostic, brand: string, field: keyof BrandDiagnostic) {
   const key = brand || "UNKNOWN";
-  const stat = diagnostic.brands[key] || (diagnostic.brands[key] = { raw: 0, saved: 0, inactive: 0, skipped: 0 });
+  const stat = diagnostic.brands[key] || (diagnostic.brands[key] = { raw: 0, saved: 0, active: 0, inactive: 0, skipped: 0 });
   stat[field]++;
 }
 
@@ -206,10 +228,11 @@ export async function POST(request: Request) {
   const { data: profile } = await supabase.from("profiles").select("role").eq("id", user.id).single();
   if (!profile || !["ADMIN", "SUPER_ADMIN"].includes(profile.role)) return NextResponse.json({ message: "Forbidden" }, { status: 403 });
 
-  let body: { marginPercent?: number; activate?: boolean } = {};
+  let body: { marginPercent?: number; activate?: boolean; bypassCache?: boolean } = {};
   try { body = await request.json(); } catch {}
   const marginPercent = Math.min(100, Math.max(0, Number(body.marginPercent ?? 10)));
   const activate = body.activate !== false;
+  const bypassCache = body.bypassCache === true;
 
   const admin = createAdminClient();
   const { data: syncLog, error: syncLogError } = await admin.from("ppob_provider_syncs").insert({ provider: "digiflazz", kind: "all", status: "RUNNING", created_by: user.id }).select("id").single();
@@ -250,11 +273,11 @@ export async function POST(request: Request) {
     }));
   }
 
-  function skip(diagnostic: CommandDiagnostic, reason: SkipReason, sku: string, row?: ProviderRow) {
+  function skip(diagnostic: CommandDiagnostic, reason: SkipReason, sku: string, row?: ProviderRow, detail?: string) {
     skippedReasons[reason] = (skippedReasons[reason] || 0) + 1;
     const list = skippedSamples[reason] || (skippedSamples[reason] = []);
     if (sku && list.length < SAMPLE_LIMIT && !list.includes(sku)) list.push(sku);
-    const brand = row ? brandKey(row) : "UNKNOWN";
+    const brand = brandKey(row);
     bumpBrand(diagnostic, brand, "skipped");
     const entry: SkippedProduct = {
       sku,
@@ -263,13 +286,14 @@ export async function POST(request: Request) {
       category: row?.category ? String(row.category) : null,
       buyer_product_status: typeof row?.buyer_product_status === "boolean" ? row.buyer_product_status : null,
       seller_product_status: typeof row?.seller_product_status === "boolean" ? row.seller_product_status : null,
+      ...(detail ? { detail } : {}),
     };
     diagnostic.skipped_count++;
-    diagnostic.skipped_products.push(entry);
+    if (diagnostic.skipped_products.length < 200) diagnostic.skipped_products.push(entry);
     console.log(JSON.stringify({ event: "DIGIFLAZZ_SYNC_SKIP", sync_id: syncId, cmd: diagnostic.cmd, ...entry }));
   }
 
-  async function persistProgress(status: "RUNNING" | "SUCCESS" | "FAILED", processedSoFar: number, errorMessage?: string | null) {
+  async function persistProgress(status: "RUNNING" | "SUCCESS" | "FAILED", processedSoFar: number, includeCache: boolean, errorMessage?: string | null) {
     if (!syncId) return;
     const payload: Record<string, unknown> = {
       fetched: summary.fetched,
@@ -282,17 +306,19 @@ export async function POST(request: Request) {
     if (status !== "RUNNING") payload.finished_at = new Date().toISOString();
     if (logHasV87) {
       payload.processed_count = processedSoFar;
-      payload.details = {
-        ...(status !== "RUNNING" ? {
-          skippedReasons,
-          skippedSamples,
-          fallbackCategory: { count: fallbackCategoryCount, categories: [...fallbackCategories].slice(0, SAMPLE_LIMIT) },
-        } : {}),
-        providerCache,
-        diagnostics,
-        partial: warnings.length > 0,
-        warnings,
-      };
+      if (includeCache || status !== "RUNNING") {
+        payload.details = {
+          ...(status !== "RUNNING" ? {
+            skippedReasons,
+            skippedSamples,
+            fallbackCategory: { count: fallbackCategoryCount, categories: [...fallbackCategories].slice(0, SAMPLE_LIMIT) },
+          } : {}),
+          providerCache,
+          diagnostics,
+          partial: warnings.length > 0,
+          warnings,
+        };
+      }
     }
     try {
       const { error } = await admin.from("ppob_provider_syncs").update(payload).eq("id", syncId);
@@ -306,10 +332,11 @@ export async function POST(request: Request) {
     const diagnostic = diagnostics[cmd];
     const cached = providerCache?.[cmd];
     const cacheAgeMs = digiflazzPriceListCacheAgeMs(providerCache, cmd);
-    if (cached && cacheAgeMs != null && cacheAgeMs < PRICE_LIST_CACHE_TTL_MS) {
+    if (!bypassCache && cached && cacheAgeMs != null && cacheAgeMs < PRICE_LIST_CACHE_TTL_MS) {
       diagnostic.source = "cache";
       diagnostic.fetched_at = cached.fetched_at;
       diagnostic.raw_count = cached.items.length;
+      warnings.push(`Pricelist ${cmd} menggunakan cache (${Math.round(cacheAgeMs / 1000)} detik lalu). Centang "Paksa ambil terbaru" jika baru menambah produk di Digiflazz.`);
       logDiagnostic(diagnostic);
       return cached.items;
     }
@@ -324,7 +351,6 @@ export async function POST(request: Request) {
           ...(providerCache || { mode: getDigiflazzPriceListMode() }),
           postpaid: { fetched_at: diagnostic.fetched_at, items: [] },
         };
-        await persistProgress("RUNNING", summary.processed);
         logDiagnostic(diagnostic);
         return [];
       }
@@ -336,7 +362,6 @@ export async function POST(request: Request) {
         ...(providerCache || { mode: getDigiflazzPriceListMode() }),
         [cmd]: { fetched_at: diagnostic.fetched_at, items: result.data },
       };
-      await persistProgress("RUNNING", summary.processed);
       logDiagnostic(diagnostic);
       return result.data;
     } catch (error: any) {
@@ -346,12 +371,12 @@ export async function POST(request: Request) {
         rc: error?.rc ?? null,
         retry_after_ms: error?.retryAfterMs ?? null,
       };
-      if (cached) {
+      if (!bypassCache && cached) {
         diagnostic.source = "stale_cache";
         diagnostic.fetched_at = cached.fetched_at;
         diagnostic.raw_count = cached.items.length;
         diagnostic.stale_cache = true;
-        const warning = `Pricelist ${cmd} memakai cache terakhir (${cached.fetched_at}) karena ${error?.message || "provider gagal"}.`;
+        const warning = `Pricelist ${cmd} memakai cache lama (${cached.fetched_at}) karena Digiflazz error: ${error?.message || "provider gagal"}.`;
         warnings.push(warning);
         console.error(JSON.stringify({ event: "DIGIFLAZZ_SYNC_STALE_CACHE", sync_id: syncId, cmd: diagnostic.cmd, fetched_at: cached.fetched_at, message: error?.message || "provider gagal" }));
         logDiagnostic(diagnostic);
@@ -380,6 +405,9 @@ export async function POST(request: Request) {
       warnings.push(`Pricelist ${failure.cmd} gagal diambil: ${failure.error?.message || "provider gagal"}.`);
     }
 
+    // Simpan cache sekali setelah fetch provider selesai
+    await persistProgress("RUNNING", 0, true);
+
     const rulesResult = await rulesPromise;
     const pricingRules = ((rulesResult.data || []) as any[]).map((r) => ({
       ...r,
@@ -396,6 +424,30 @@ export async function POST(request: Request) {
     for (const row of commandResults.postpaid || []) rows.push({ row, serviceKind: "postpaid" });
     summary.fetched = rows.length;
 
+    // Muat mapping provider_sku -> product_id & slug yang sudah ada di DB agar slug stabil dan tidak bentrok
+    const existingServiceMap = new Map<string, { product_id: string; slug: string | null }>();
+    for (let offset = 0; ; offset += SELECT_PAGE) {
+      const { data: page } = await admin
+        .from("ppob_services")
+        .select("provider_sku, product_id, products(slug)")
+        .eq("provider", "digiflazz")
+        .range(offset, offset + SELECT_PAGE - 1);
+      const pageRows = (page || []) as any[];
+      for (const s of pageRows) {
+        const prod = Array.isArray(s.products) ? s.products[0] : s.products;
+        existingServiceMap.set(String(s.provider_sku), { product_id: String(s.product_id), slug: prod?.slug || null });
+      }
+      if (pageRows.length < SELECT_PAGE) break;
+    }
+
+    const existingProductSlugs = new Set<string>();
+    for (let offset = 0; ; offset += SELECT_PAGE) {
+      const { data: page } = await admin.from("products").select("slug").range(offset, offset + SELECT_PAGE - 1);
+      const pageRows = page || [];
+      for (const p of pageRows) existingProductSlugs.add(p.slug);
+      if (pageRows.length < SELECT_PAGE) break;
+    }
+
     const now = new Date().toISOString();
     const prepared: PreparedRow[] = [];
     const seenSku = new Set<string>();
@@ -408,7 +460,8 @@ export async function POST(request: Request) {
       const sku = String(r.buyer_sku_code || "").trim();
       const name = String(r.product_name || r.brand || sku).trim();
       const providerBase = safeNumber(r.price);
-      bumpBrand(diagnostic, brandKey(r), "raw");
+      const bKey = brandKey(r);
+      bumpBrand(diagnostic, bKey, "raw");
       if (!sku || !name) {
         diagnostic.invalid_data_count++;
         skip(diagnostic, "invalid_data", sku || name, r);
@@ -431,10 +484,11 @@ export async function POST(request: Request) {
         if (rawCategory) fallbackCategories.add(rawCategory);
       }
 
-      let productSlug = `ppob-${slugify(sku)}`;
+      const existing = existingServiceMap.get(sku);
+      let productSlug = existing?.slug || `ppob-${slugify(sku)}`;
       const owner = slugOwner.get(productSlug);
-      if (owner && owner !== sku) {
-        productSlug = `${productSlug}-${crypto.createHash("sha1").update(sku).digest("hex").slice(0, 8)}`;
+      if ((owner && owner !== sku) || (!existing && existingProductSlugs.has(productSlug))) {
+        productSlug = `ppob-${slugify(sku)}-${crypto.createHash("sha1").update(sku).digest("hex").slice(0, 8)}`;
         diagnostic.slug_collision_resolved++;
       }
 
@@ -451,6 +505,8 @@ export async function POST(request: Request) {
       if (!buyerActive) diagnostic.buyer_inactive_count++;
       if (!sellerActive) diagnostic.seller_inactive_count++;
       if (!buyerActive && !sellerActive) diagnostic.both_inactive_count++;
+
+      // Produk gangguan di Digiflazz tetap tersimpan, ditandai nonaktif (is_active=false, provider_active=false)
       const activeFromProvider = buyerActive && sellerActive && (item.serviceKind === "postpaid" || providerBase > 0);
       const brandSuffix = r.brand && !name.toLowerCase().includes(String(r.brand).toLowerCase()) ? ` - ${r.brand}` : "";
       const targetSchema = item.serviceKind === "postpaid"
@@ -461,8 +517,9 @@ export async function POST(request: Request) {
         sku,
         productSlug,
         serviceKind: item.serviceKind,
-        brand: brandKey(r),
+        brand: bKey,
         providerActive: activeFromProvider,
+        rawRow: r,
         product: {
           name: `${name}${brandSuffix}`.slice(0, 240),
           slug: productSlug,
@@ -509,15 +566,6 @@ export async function POST(request: Request) {
       for (const c of insertedCats || []) categoryIdBySlug.set(c.slug, c.id);
     }
     for (const p of prepared) p.product.category_id = categoryIdBySlug.get(String(p.service.category)) || null;
-
-    const existingProductSlugs = new Set<string>();
-    for (let offset = 0; ; offset += SELECT_PAGE) {
-      const { data: page } = await admin.from("products").select("slug").eq("product_type", "ppob").range(offset, offset + SELECT_PAGE - 1);
-      const pageRows = page || [];
-      for (const p of pageRows) existingProductSlugs.add(p.slug);
-      if (pageRows.length < SELECT_PAGE) break;
-    }
-
     const slugToProductId = new Map<string, string>();
     let handled = 0;
     for (const batch of chunk(prepared, UPSERT_BATCH)) {
@@ -530,14 +578,14 @@ export async function POST(request: Request) {
           if (one?.id) slugToProductId.set(p.productSlug, one.id);
           else {
             if (oneError) console.error(JSON.stringify({ event: "DIGIFLAZZ_PRODUCT_ROW_ERROR", sync_id: syncId, sku: p.sku, message: oneError.message }));
-            skip(diagnostics[p.serviceKind], "product_upsert_error", p.sku);
+            skip(diagnostics[p.serviceKind], "product_upsert_error", p.sku, p.rawRow, oneError?.message);
           }
         }
       } else {
         for (const row of upserted) slugToProductId.set(row.slug, row.id);
       }
       handled += batch.length;
-      await persistProgress("RUNNING", handled);
+      await persistProgress("RUNNING", handled, false);
     }
 
     const serviceOk = new Set<string>();
@@ -551,7 +599,7 @@ export async function POST(request: Request) {
           const { error: oneError } = await admin.from("ppob_services").upsert({ ...p.service, product_id: slugToProductId.get(p.productSlug) }, { onConflict: "provider,provider_sku" });
           if (oneError) {
             console.error(JSON.stringify({ event: "DIGIFLAZZ_SERVICE_ROW_ERROR", sync_id: syncId, sku: p.sku, message: oneError.message }));
-            skip(diagnostics[p.serviceKind], "service_upsert_error", p.sku);
+            skip(diagnostics[p.serviceKind], "service_upsert_error", p.sku, p.rawRow, oneError.message);
           } else serviceOk.add(p.sku);
         }
       } else {
@@ -562,7 +610,7 @@ export async function POST(request: Request) {
     for (const p of prepared) {
       if (!serviceOk.has(p.sku)) continue;
       const diagnostic = diagnostics[p.serviceKind];
-      if (existingProductSlugs.has(p.productSlug)) {
+      if (existingProductSlugs.has(p.productSlug) || existingServiceMap.has(p.sku)) {
         summary.updated++;
         diagnostic.updated_count++;
       } else {
@@ -571,25 +619,73 @@ export async function POST(request: Request) {
       }
       diagnostic.saved_count++;
       bumpBrand(diagnostic, p.brand, "saved");
-      if (!p.providerActive) bumpBrand(diagnostic, p.brand, "inactive");
+      if (p.providerActive) bumpBrand(diagnostic, p.brand, "active");
+      else bumpBrand(diagnostic, p.brand, "inactive");
     }
     summary.skipped = summary.fetched - summary.created - summary.updated;
 
     const brandReport: Record<string, BrandDiagnostic> = {};
     for (const diagnostic of Object.values(diagnostics)) {
       for (const [brand, counts] of Object.entries(diagnostic.brands)) {
-        const total = brandReport[brand] || (brandReport[brand] = { raw: 0, saved: 0, inactive: 0, skipped: 0 });
+        const total = brandReport[brand] || (brandReport[brand] = { raw: 0, saved: 0, active: 0, inactive: 0, skipped: 0 });
         total.raw += counts.raw;
         total.saved += counts.saved;
+        total.active += counts.active;
         total.inactive += counts.inactive;
         total.skipped += counts.skipped;
       }
     }
 
-    await persistProgress("SUCCESS", summary.processed);
+    // Hitung total produk aktual di database per brand (dipaginasi agar tidak terpotong batas 1000 baris)
+    const dbByBrand: Record<string, { total: number; active: number; inactive: number }> = {};
+    let dbTotal = 0;
+    let dbActive = 0;
+    let dbInactive = 0;
+    for (let offset = 0; ; offset += SELECT_PAGE) {
+      const { data: page } = await admin
+        .from("ppob_services")
+        .select("brand, provider_active")
+        .eq("provider", "digiflazz")
+        .range(offset, offset + SELECT_PAGE - 1);
+      const pageRows = (page || []) as Array<{ brand: string | null; provider_active: boolean | null }>;
+      for (const s of pageRows) {
+        const b = String(s.brand || "UNKNOWN").trim().toUpperCase() || "UNKNOWN";
+        const stat = dbByBrand[b] || (dbByBrand[b] = { total: 0, active: 0, inactive: 0 });
+        stat.total++;
+        dbTotal++;
+        if (s.provider_active) {
+          stat.active++;
+          dbActive++;
+        } else {
+          stat.inactive++;
+          dbInactive++;
+        }
+      }
+      if (pageRows.length < SELECT_PAGE) break;
+    }
+
+    const allBrands = new Set([...Object.keys(brandReport), ...Object.keys(dbByBrand)]);
+    const brandComparison: BrandDbComparison[] = [...allBrands]
+      .sort((a, b) => a.localeCompare(b, "id"))
+      .map((brand) => {
+        const digi = brandReport[brand] || { raw: 0, saved: 0, active: 0, inactive: 0, skipped: 0 };
+        const db = dbByBrand[brand] || { total: 0, active: 0, inactive: 0 };
+        return {
+          brand,
+          digiflazz_raw: digi.raw,
+          digiflazz_active: digi.active,
+          digiflazz_inactive: digi.inactive,
+          skipped: digi.skipped,
+          db_total: db.total,
+          db_active: db.active,
+          db_inactive: db.inactive,
+        };
+      });
+
+    await persistProgress("SUCCESS", summary.processed, true);
     logDiagnostic(diagnostics.prepaid);
     logDiagnostic(diagnostics.postpaid);
-    console.log(JSON.stringify({ event: "DIGIFLAZZ_SYNC_COMPLETE", sync_id: syncId, ...summary, partial: warnings.length > 0, brands: brandReport }));
+    console.log(JSON.stringify({ event: "DIGIFLAZZ_SYNC_COMPLETE", sync_id: syncId, ...summary, dbTotal, dbActive, dbInactive, partial: warnings.length > 0 }));
     return NextResponse.json({
       ok: true,
       fetched: summary.fetched,
@@ -607,11 +703,14 @@ export async function POST(request: Request) {
       warnings,
       diagnostics,
       brands: brandReport,
+      database: { total: dbTotal, active: dbActive, inactive: dbInactive },
+      brandComparison,
     });
-  } catch (error: any) {
+
+    } catch (error: any) {
     const rateLimited = isDigiflazzRateLimitError(error);
     const message = rateLimited
-      ? "Digiflazz membatasi pengecekan pricelist. Tunggu hingga 5 menit lalu coba lagi."
+      ? "Digiflazz membatasi pengecekan pricelist (maks 1x per 5 menit). Tunggu hingga 5 menit lalu coba lagi."
       : error?.httpStatus === 407
         ? "Koneksi server ke Digiflazz ditolak (HTTP 407). Periksa proxy/firewall Vercel dan whitelist IP Digiflazz."
         : error?.rc === "45"
@@ -631,7 +730,7 @@ export async function POST(request: Request) {
       processed: summary.processed,
       fetched: summary.fetched,
     }));
-    await persistProgress("FAILED", summary.processed, `${message} (diproses ${summary.processed}/${summary.fetched} SKU sebelum gagal)`);
+    await persistProgress("FAILED", summary.processed, false, `${message} (diproses ${summary.processed}/${summary.fetched} SKU sebelum gagal)`);
     return NextResponse.json({
       message,
       fetched: summary.fetched,

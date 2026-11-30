@@ -53,17 +53,24 @@ const CONFIG: Record<string, { title: string; desc: string; icon: string }> = {
 };
 
 export default async function PPOBCategoryPage({ params }: { params: { category: string } }) {
-  const config = CONFIG[params.category];
-  if (!config) notFound();
   const supabase = createClient();
-  const { data } = await supabase
-    .from("ppob_services")
-    .select("id, product_id, provider_sku, service_kind, category, brand, products(id, name, slug, price, thumbnail_url)")
-    .eq("category", params.category)
-    .eq("provider_active", true)
-    .order("brand", { ascending: true });
+  const PAGE_SIZE = 1000;
+  const rows: any[] = [];
+  for (let offset = 0; ; offset += PAGE_SIZE) {
+    const { data } = await supabase
+      .from("ppob_services")
+      .select("id, product_id, provider_sku, service_kind, category, brand, products(id, name, slug, price, thumbnail_url)")
+      .eq("category", params.category)
+      .eq("provider_active", true)
+      .order("brand", { ascending: true })
+      .order("id", { ascending: true })
+      .range(offset, offset + PAGE_SIZE - 1);
+    const pageRows = data || [];
+    rows.push(...pageRows);
+    if (pageRows.length < PAGE_SIZE) break;
+  }
 
-  const services = (data || []).map((row: any) => ({
+  const services = rows.map((row: any) => ({
     id: row.id, product_id: row.product_id, provider_sku: row.provider_sku, service_kind: row.service_kind,
     category: row.category, brand: row.brand, product: row.products,
   }));
