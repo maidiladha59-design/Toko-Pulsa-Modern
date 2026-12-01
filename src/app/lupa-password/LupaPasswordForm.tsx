@@ -7,7 +7,7 @@ import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import { useToast } from "@/components/ToastProvider";
 import Icon from "@/components/icons/Icon";
-import Button from "@/components/Button";
+import Button from "@/components/ui/Button";
 import Input from "@/components/ui/Input";
 import {
   friendlyPasswordResetError,
@@ -62,59 +62,67 @@ export default function LupaPasswordForm() {
   }
 
   return (
-    <div className="mx-auto max-w-md animate-page-in pb-24 md:pb-0">
-      <div className="overflow-hidden rounded-[2rem] border border-app-border bg-app-surface shadow-xl shadow-zinc-950/10">
-        <div className="bg-gradient-to-br from-black via-zinc-950 to-zinc-950 p-7 text-white">
+    <div className="mx-auto w-full max-w-md animate-page-in pb-6">
+      <div className="overflow-hidden rounded-3xl border border-app-border bg-app-surface shadow-sm">
+        <div className="app-hero p-6 sm:p-8">
           <Image
             src="/aidil-logo.png"
-            alt="Aidil Store"
+            alt="AIDIL STORE"
             width={48}
             height={48}
-            className="h-12 w-12 rounded-2xl bg-white p-2"
+            priority
+            className="h-12 w-12 rounded-xl object-cover shadow-sm"
           />
-          <p className="mt-5 text-xs font-black uppercase tracking-[.2em] text-gold-200">
+          <p className="mt-5 text-xs font-bold uppercase tracking-widest text-[color:var(--hero-accent)]">
             AIDIL STORE
           </p>
-          <h1 className="mt-2 text-2xl font-black">Lupa password?</h1>
-          <p className="mt-2 text-sm text-gold-100">
+          <h1 className="mt-1.5 text-2xl font-black tracking-tight text-[color:var(--hero-text)]">
+            Lupa password?
+          </h1>
+          <p className="mt-2 text-sm leading-6 text-[color:var(--hero-text-muted)]">
             Masukkan email akun Anda. Kami akan mengirim kode verifikasi 6 digit
             untuk membuat password baru.
           </p>
         </div>
 
-        <div className="p-7 sm:p-8">
+        <div className="p-6 sm:p-8">
           <form onSubmit={handleSubmit} className="space-y-4">
             <Input
               label="Email"
               type="email"
               required
               value={email}
-              onChange={(e) => setEmail(e.target.value)}
+              onChange={(e) => {
+                setEmail(e.target.value);
+                if (error) setError(null);
+              }}
               autoComplete="email"
               placeholder="nama@email.com"
-              hint="Gunakan email yang Anda pakai untuk login."
+              hint="Gunakan email yang Anda pakai untuk masuk."
             />
 
             {error && (
               <div
                 role="alert"
-                className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300"
+                className="rounded-xl border border-danger-500/30 bg-danger-500/10 px-4 py-3 text-sm font-medium text-danger-600 dark:text-danger-400"
               >
                 {error}
               </div>
             )}
 
-            <Button type="submit" loading={loading} className="w-full">
+            <Button type="submit" loading={loading} className="min-h-[44px] w-full">
               Kirim Kode Verifikasi
             </Button>
           </form>
 
-          <Link
-            href="/login"
-            className="mt-5 flex items-center justify-center gap-1.5 text-center text-sm font-bold text-app-kicker hover:underline"
-          >
-            <Icon name="arrow_left" size={16} /> Kembali ke Login
-          </Link>
+          <div className="mt-6 border-t border-app-border pt-4 text-center">
+            <Link
+              href="/login"
+              className="inline-flex min-h-[44px] items-center justify-center gap-1.5 text-sm font-bold text-app-kicker hover:underline"
+            >
+              <Icon name="arrow_left" size={16} /> Kembali ke Masuk
+            </Link>
+          </div>
         </div>
       </div>
     </div>

@@ -6,7 +6,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import { useToast } from "@/components/ToastProvider";
-import Button from "@/components/Button";
+import Button from "@/components/ui/Button";
 import Icon from "@/components/icons/Icon";
 import Input from "@/components/ui/Input";
 import {
@@ -118,31 +118,33 @@ export default function VerifikasiKodeResetForm() {
   }
 
   return (
-    <div className="mx-auto max-w-md animate-page-in pb-24 md:pb-0">
-      <div className="overflow-hidden rounded-[2rem] border border-app-border bg-app-surface shadow-xl shadow-zinc-950/10">
-        <div className="bg-gradient-to-br from-black via-zinc-950 to-zinc-950 p-7 text-white">
+    <div className="mx-auto w-full max-w-md animate-page-in pb-6">
+      <div className="overflow-hidden rounded-3xl border border-app-border bg-app-surface shadow-sm">
+        <div className="app-hero p-6 sm:p-8">
           <Image
             src="/aidil-logo.png"
-            alt="Aidil Store"
+            alt="AIDIL STORE"
             width={48}
             height={48}
-            className="h-12 w-12 rounded-2xl bg-white p-2"
+            priority
+            className="h-12 w-12 rounded-xl object-cover shadow-sm"
           />
-          <p className="mt-5 text-xs font-black uppercase tracking-[.2em] text-gold-200">
+          <p className="mt-5 text-xs font-bold uppercase tracking-widest text-[color:var(--hero-accent)]">
             AIDIL STORE
           </p>
-          <h1 className="mt-2 text-2xl font-black">Verifikasi kode reset</h1>
-          <p className="mt-2 text-sm text-gold-100">
-            Kode verifikasi 6 digit sudah dikirim ke email Anda, masukkan kode
-            di bawah ini.
+          <h1 className="mt-1.5 text-2xl font-black tracking-tight text-[color:var(--hero-text)]">
+            Verifikasi kode reset
+          </h1>
+          <p className="mt-2 text-sm leading-6 text-[color:var(--hero-text-muted)]">
+            Masukkan kode verifikasi 6 digit yang telah dikirim ke email Anda.
           </p>
         </div>
 
-        <div className="p-7 sm:p-8">
+        <div className="p-6 sm:p-8">
           {!hasEmail ? (
             <div className="text-center" role="alert">
-              <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-app-inset text-2xl font-black text-app-kicker">
-                !
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-app-inset text-app-kicker">
+                <Icon name="warning" size={24} />
               </div>
               <h2 className="mt-4 text-lg font-black text-app-text">
                 Email verifikasi tidak ditemukan
@@ -153,7 +155,7 @@ export default function VerifikasiKodeResetForm() {
               </p>
               <Link
                 href="/lupa-password"
-                className="btn-gold mt-5 inline-flex min-h-[44px] items-center justify-center rounded-xl px-5 py-2.5 text-sm font-black transition"
+                className="btn-gold mt-5 inline-flex min-h-[44px] w-full items-center justify-center rounded-xl px-5 py-2.5 text-sm font-bold transition"
               >
                 Minta Kode Verifikasi
               </Link>
@@ -163,7 +165,7 @@ export default function VerifikasiKodeResetForm() {
               <form onSubmit={handleVerify} className="space-y-4">
                 <div className="rounded-2xl border border-app-border bg-app-inset px-4 py-3 text-sm text-app-muted">
                   Kode dikirim ke{" "}
-                  <span className="font-black text-app-text">{email}</span>.{" "}
+                  <span className="font-bold text-app-text break-all">{email}</span>.{" "}
                   <Link
                     href="/lupa-password"
                     className="font-bold text-app-kicker hover:underline"
@@ -182,22 +184,23 @@ export default function VerifikasiKodeResetForm() {
                   pattern="[0-9]*"
                   autoFocus
                   value={code}
-                  onChange={(e) =>
+                  onChange={(e) => {
                     setCode(
                       e.target.value
                         .replace(/\D/g, "")
                         .slice(0, CODE_LENGTH)
-                    )
-                  }
-                  placeholder="••••••"
-                  className="text-center text-2xl font-black tracking-[0.45em]"
+                    );
+                    if (error) setError(null);
+                  }}
+                  placeholder="000000"
+                  className="text-center text-2xl font-black tracking-[0.4em] tabular-nums"
                   hint={`Masukkan ${CODE_LENGTH} digit angka dari email.`}
                 />
 
                 {error && (
                   <div
                     role="alert"
-                    className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300"
+                    className="rounded-xl border border-danger-500/30 bg-danger-500/10 px-4 py-3 text-sm font-medium text-danger-600 dark:text-danger-400"
                   >
                     {error}
                   </div>
@@ -206,13 +209,18 @@ export default function VerifikasiKodeResetForm() {
                 {info && (
                   <div
                     role="status"
-                    className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
+                    className="rounded-xl border border-success-500/30 bg-success-500/10 px-4 py-3 text-sm font-medium text-success-700 dark:text-success-300"
                   >
                     {info}
                   </div>
                 )}
 
-                <Button type="submit" loading={verifying} className="w-full">
+                <Button
+                  type="submit"
+                  loading={verifying}
+                  disabled={verifying || code.length !== CODE_LENGTH}
+                  className="min-h-[44px] w-full"
+                >
                   Verifikasi
                 </Button>
               </form>
@@ -220,28 +228,30 @@ export default function VerifikasiKodeResetForm() {
               <div className="mt-4 border-t border-app-border pt-4">
                 <Button
                   type="button"
-                  variant="secondary"
-                  className="w-full"
+                  variant="outline"
+                  className="min-h-[44px] w-full"
                   loading={resending}
                   disabled={cooldown > 0 || resending}
                   onClick={() => void handleResend()}
                 >
                   {cooldown > 0
-                    ? `Kirim Ulang Kode (${cooldown}s)`
+                    ? `Kirim Ulang Kode (${cooldown} dtk)`
                     : "Kirim Ulang Kode"}
                 </Button>
-                <p className="mt-2 text-center text-xs text-app-subtle">
-                  Tidak menerima kode? Cek folder spam atau kirim ulang setelah
-                  cooldown berakhir.
+                <p className="mt-2 text-center text-xs leading-5 text-app-subtle">
+                  Belum menerima kode? Cek folder spam atau kirim ulang setelah
+                  jeda waktu selesai.
                 </p>
               </div>
 
-              <Link
-                href="/login"
-                className="mt-5 flex items-center justify-center gap-1.5 text-center text-sm font-bold text-app-kicker hover:underline"
-              >
-                <Icon name="arrow_left" size={16} /> Kembali ke Login
-              </Link>
+              <div className="mt-4 border-t border-app-border pt-4 text-center">
+                <Link
+                  href="/login"
+                  className="inline-flex min-h-[44px] items-center justify-center gap-1.5 text-sm font-bold text-app-kicker hover:underline"
+                >
+                  <Icon name="arrow_left" size={16} /> Kembali ke Masuk
+                </Link>
+              </div>
             </>
           )}
         </div>

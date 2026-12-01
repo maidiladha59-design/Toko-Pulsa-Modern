@@ -1,9 +1,11 @@
-'use client';
+"use client";
 
-import { useEffect, useState } from 'react';
-import { useRouter } from 'next/navigation';
-import { formatRupiah } from '@/lib/utils';
-import Icon from '@/components/icons/Icon';
+import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+import { formatRupiah } from "@/lib/utils";
+import Icon from "@/components/icons/Icon";
+import Button from "@/components/ui/Button";
+import { Card } from "@/components/ui/Card";
 
 type PendingPayment = {
   raw: string;
@@ -16,36 +18,31 @@ export default function QrisConfirmPage() {
   const router = useRouter();
   const [payment, setPayment] = useState<PendingPayment | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState("");
   const [success, setSuccess] = useState(false);
 
   useEffect(() => {
-    const stored = sessionStorage.getItem('qris_payment');
-
+    const stored = sessionStorage.getItem("qris_payment");
     if (!stored) {
-      router.replace('/scan-qris');
+      router.replace("/scan-qris");
       return;
     }
-
     try {
       setPayment(JSON.parse(stored));
     } catch {
-      router.replace('/scan-qris');
+      router.replace("/scan-qris");
     }
   }, [router]);
 
   async function handleConfirmPayment() {
-    if (!payment) return;
-
+    if (!payment || loading) return;
     setLoading(true);
-    setError('');
+    setError("");
 
     try {
-      // PENTING: sesuaikan endpoint ini dengan API route pembayaran QRIS
-      // yang sudah/akan Anda buat di backend (potong saldo wallet + kirim ke payment gateway).
-      const response = await fetch('/api/payment/qris', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+      const response = await fetch("/api/payment/qris", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           rawQris: payment.raw,
           merchantName: payment.merchantName,
@@ -54,15 +51,14 @@ export default function QrisConfirmPage() {
       });
 
       const data = await response.json().catch(() => ({}));
-
       if (!response.ok) {
-        throw new Error(data.message || 'Pembayaran gagal diproses.');
+        throw new Error(data.message || "Pembayaran gagal diproses.");
       }
 
       setSuccess(true);
-      sessionStorage.removeItem('qris_payment');
+      sessionStorage.removeItem("qris_payment");
     } catch (err: any) {
-      setError(err?.message || 'Pembayaran gagal diproses.');
+      setError(err?.message || "Pembayaran gagal diproses.");
     } finally {
       setLoading(false);
     }
@@ -72,87 +68,83 @@ export default function QrisConfirmPage() {
 
   if (success) {
     return (
-      <main className="flex min-h-screen items-center justify-center bg-app-bg px-4">
-        <div className="w-full max-w-md rounded-3xl bg-app-surface p-8 text-center shadow-xl">
-          <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-success-100 text-success-700 dark:bg-success-500/15 dark:text-success-300">
-            <Icon name="check_circle" size={30} />
-          </div>
-          <h1 className="text-xl font-black text-app-text">Pembayaran Berhasil</h1>
-          <p className="mt-2 text-sm text-app-muted">
-            Pembayaran ke {payment.merchantName} sebesar Rp{' '}
-            {formatRupiah(Number(payment.amount))} berhasil diproses.
-          </p>
-          <button
-            type="button"
-            onClick={() => router.push('/')}
-            className="btn-gold mt-6 w-full rounded-xl px-4 py-3 text-sm font-black"
-          >
-            Kembali ke Beranda
-          </button>
+      <div className="customer-shell">
+        <div className="mx-auto flex min-h-[70vh] w-full max-w-md items-center justify-center animate-page-in">
+          <Card className="w-full p-6 text-center sm:p-8">
+            <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-success-100 text-success-700 dark:bg-success-500/15 dark:text-success-300">
+              <Icon name="check_circle" size={32} />
+            </div>
+            <h1 className="mt-4 text-xl font-black text-app-text">Pembayaran Berhasil</h1>
+            <p className="mt-2 text-sm leading-6 text-app-muted">
+              Pembayaran ke <b className="text-app-text">{payment.merchantName}</b> sebesar{" "}
+              <b className="tabular-nums text-app-text">{formatRupiah(Number(payment.amount))}</b> berhasil diproses.
+            </p>
+            <Button onClick={() => router.push("/")} className="mt-6 min-h-[44px] w-full">
+              Kembali ke Beranda
+            </Button>
+          </Card>
         </div>
-      </main>
+      </div>
     );
   }
 
   return (
-    <main className="min-h-screen bg-app-bg px-4 py-8">
-      <div className="mx-auto max-w-lg">
-        <div className="overflow-hidden rounded-3xl bg-app-surface shadow-xl">
-          <div className="bg-slate-950 px-6 py-6 text-white">
-            <h1 className="text-2xl font-bold">Konfirmasi Pembayaran</h1>
-            <p className="mt-1 text-sm text-slate-300">
-              Periksa detail sebelum melanjutkan.
+    <div className="customer-shell">
+      <div className="mx-auto w-full max-w-[480px] animate-page-in space-y-5">
+        <section className="app-hero rounded-3xl p-6">
+          <p className="text-xs font-black uppercase tracking-widest text-[color:var(--hero-accent)]">QRIS</p>
+          <h1 className="mt-1 text-2xl font-black text-[color:var(--hero-text)]">Konfirmasi Pembayaran</h1>
+          <p className="mt-1 text-sm text-[color:var(--hero-text-muted)]">
+            Periksa nama merchant dan nominal sebelum saldo dipotong.
+          </p>
+        </section>
+
+        <Card className="space-y-4">
+          <div className="rounded-2xl border border-app-border bg-app-inset p-4">
+            <p className="text-xs font-bold uppercase tracking-wider text-app-subtle">Merchant</p>
+            <p className="mt-1 break-words text-lg font-black text-app-text">{payment.merchantName}</p>
+
+            <p className="mt-4 text-xs font-bold uppercase tracking-wider text-app-subtle">
+              Total Pembayaran
             </p>
+            <p className="mt-1 text-3xl font-black tabular-nums text-app-kicker">
+              {formatRupiah(Number(payment.amount))}
+            </p>
+
+            {payment.isStatic && (
+              <p className="mt-2 text-xs text-app-muted">
+                Nominal ini Anda masukkan secara manual (QRIS statis).
+              </p>
+            )}
           </div>
 
-          <div className="space-y-5 p-6">
-            <div className="rounded-2xl border border-app-border bg-app-inset p-5">
-              <p className="text-xs font-medium uppercase text-app-muted">Merchant</p>
-              <p className="mt-1 text-lg font-bold text-app-text">{payment.merchantName}</p>
+          <div className="flex items-start gap-2.5 rounded-2xl border border-app-border bg-app-accent-soft p-3.5 text-xs leading-5 text-app-muted">
+            <Icon name="wallet" size={16} className="mt-0.5 shrink-0 text-app-kicker" />
+            <span>Pembayaran akan dipotong langsung dari saldo AIDIL STORE Anda.</span>
+          </div>
 
-              <p className="mt-4 text-xs font-medium uppercase text-app-muted">
-                Total Pembayaran
-              </p>
-              <p className="mt-1 text-3xl font-black text-app-text">
-                {formatRupiah(Number(payment.amount))}
-              </p>
-
-              {payment.isStatic && (
-                <p className="mt-2 text-xs text-app-muted">
-                  Nominal ini Anda masukkan sendiri (QRIS statis).
-                </p>
-              )}
+          {error && (
+            <div role="alert" className="rounded-xl border border-danger-500/30 bg-danger-500/10 p-3 text-sm font-medium text-danger-600 dark:text-danger-400">
+              {error}
             </div>
+          )}
 
-            <div className="rounded-2xl border border-gold-400/40 bg-app-accent-soft p-4 text-xs text-app-muted">
-              Pembayaran akan dipotong langsung dari saldo AIDIL STORE Anda.
-            </div>
-
-            {error && (
-              <div className="rounded-xl border border-danger-500/30 bg-danger-500/10 p-3 text-sm text-danger-700 dark:text-danger-300">
-                {error}
-              </div>
-            )}
-
-            <button
+          <div className="space-y-2 pt-1">
+            <Button onClick={handleConfirmPayment} loading={loading} className="min-h-[44px] w-full">
+              {loading ? "Memproses..." : "Bayar Sekarang"}
+            </Button>
+            <Button
               type="button"
-              onClick={handleConfirmPayment}
+              variant="outline"
               disabled={loading}
-              className="btn-gold w-full rounded-2xl px-5 py-3 font-black transition disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {loading ? 'Memproses...' : 'Bayar Sekarang'}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => router.push('/scan-qris')}
-              className="w-full rounded-2xl border border-app-border px-5 py-3 text-sm font-semibold text-app-muted hover:bg-app-inset"
+              onClick={() => router.push("/scan-qris")}
+              className="min-h-[44px] w-full"
             >
               Batal
-            </button>
+            </Button>
           </div>
-        </div>
+        </Card>
       </div>
-    </main>
+    </div>
   );
 }

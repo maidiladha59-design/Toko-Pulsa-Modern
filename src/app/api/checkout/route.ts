@@ -15,9 +15,6 @@ const bodySchema = z.object({
   targets: z.record(z.object({ customer_no: z.string().min(3).max(64), target_data: z.record(z.unknown()).optional() })).optional(),
 });
 
-// Checkout atomic: harga & stok diambil dari database (tidak percaya client),
-// saldo dikurangi dalam satu transaction lewat fungsi `checkout` di database.
-// idempotency_key mencegah double-click menghasilkan dua pembelian.
 export async function POST(request: Request) {
   const supabase = createClient();
 
@@ -52,7 +49,6 @@ export async function POST(request: Request) {
     return NextResponse.json({ message: "PIN transaksi salah." }, { status: 401 });
   }
 
-  // Validasi target PPOB sebelum saldo dipotong.
   const { data: ppobServices } = await supabase.from("ppob_services").select("product_id, service_kind, category").in("product_id", items.map((item) => item.product_id)).eq("provider_active", true);
   const { data: profile } = await supabase.from("profiles").select("account_type").eq("id", user.id).single();
   const isReseller = profile?.account_type === "RESELLER";
@@ -108,11 +104,10 @@ export async function POST(request: Request) {
     return NextResponse.json({ message: "Checkout gagal. Silakan coba lagi." }, { status: 500 });
   }
 
-  // Siapkan transaksi PPOB menggunakan target yang dikirim dari checkout.
+  let hasPpob = false;
   try {
     const admin = createAdminClient();
     const { data: ppobItems } = await admin.from("order_items").select("id, product_id, ppob_services(id, provider, provider_sku, service_kind)").eq("order_id", orderId);
-    let hasPpob = false;
     for (const item of (ppobItems || []) as any[]) {
       const service = Array.isArray(item.ppob_services) ? item.ppob_services[0] : item.ppob_services;
       if (!service) continue;
@@ -131,27 +126,28 @@ export async function POST(request: Request) {
     console.error("PPOB WALLET PREP ERROR:", ppobError);
   }
 
-  // Produk digital yang langsung dibayar saldo dapat diselesaikan otomatis.
-  // Produk/jasa non-digital tetap PROCESSING agar admin dapat menyelesaikannya manual.
-  try {
-    const admin = createAdminClient();
-    const { data: items } = await admin
-      .from("order_items")
-      .select("product_id, products(product_type), ppob_services(id)")
-      .eq("order_id", orderId);
-    const allDigital =
-  Boolean(items?.length) &&
-  (items ?? []).every(
-    (item: any) =>
-      item.products?.product_type === "DIGITAL" &&
-      item.ppob_services
-  );
-    if (allDigital) {
-      await admin.from("orders").update({ status: "COMPLETED", updated_at: new Date().toISOString() }).eq("id", orderId).eq("status", "PROCESSING");
+  if (!hasPpob) {
+    try {
+      const admin = createAdminClient();
+      const { data: orderItems } = await admin
+        .from("order_items")
+        .select("product_id, products(product_type)")
+        .eq("order_id", orderId);
+      const allDigital =
+        Boolean(orderItems?.length) &&
+        (orderItems ?? []).every(
+          (item: any) => String(item.products?.product_type || "").toLowerCase() === "digital"
+        );
+      if (allDigital) {
+        await admin
+          .from("orders")
+          .update({ status: "COMPLETED", updated_at: new Date().toISOString() })
+          .eq("id", orderId)
+          .eq("status", "PROCESSING");
+      }
+    } catch (completionError) {
+      console.error("AUTO COMPLETE ORDER ERROR:", completionError);
     }
-  } catch (completionError) {
-    console.error("AUTO COMPLETE ORDER ERROR:", completionError);
-    // Pembayaran tetap berhasil; admin masih dapat menyelesaikan order dari panel.
   }
 
   try {

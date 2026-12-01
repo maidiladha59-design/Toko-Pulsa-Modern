@@ -12,6 +12,15 @@ const REDUCED_HOLD_MS = 250;
 // menganggap splash "sudah pernah tampil" lalu menghilang sebelum sempat terlihat.
 let claimedInThisDocument = false;
 
+function notifyLoaderDone() {
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.aidilLoaderDone = "1";
+  }
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("aidil:app-loader-done"));
+  }
+}
+
 export default function AppLoader() {
   const [phase, setPhase] = useState<"idle" | "active" | "leaving" | "done">("idle");
 
@@ -23,6 +32,7 @@ export default function AppLoader() {
       /* sessionStorage tidak tersedia (private mode) — boleh tampil lagi */
     }
     if (seen && !claimedInThisDocument) {
+      notifyLoaderDone();
       setPhase("done");
       return;
     }
@@ -44,6 +54,7 @@ export default function AppLoader() {
     const t1 = window.setTimeout(() => setPhase("leaving"), hold);
     const t2 = window.setTimeout(() => {
       document.body.style.overflow = prevOverflow;
+      notifyLoaderDone();
       setPhase("done");
     }, hold + fade);
 
@@ -60,7 +71,7 @@ export default function AppLoader() {
     <div
       role="status"
       aria-live="polite"
-      className={`fixed inset-0 z-[9999] flex items-center justify-center bg-zinc-950 transition-opacity duration-300 ease-out ${
+      className={`fixed inset-0 z-[9999] flex items-center justify-center bg-app-bg text-app-text transition-opacity duration-300 ease-out ${
         phase === "leaving" ? "pointer-events-none opacity-0" : "opacity-100"
       }`}
     >
@@ -68,19 +79,21 @@ export default function AppLoader() {
       <div className="relative flex flex-col items-center gap-5 px-6 text-center">
         <div className="relative flex h-24 w-24 items-center justify-center">
           <span className="app-loader-halo absolute inset-0 rounded-full" aria-hidden="true" />
-          <span className="absolute inset-0 rounded-full border border-gold-400/25" aria-hidden="true" />
+          <span className="absolute inset-0 rounded-full border border-app-border bg-app-surface/60" aria-hidden="true" />
           <Image
             src="/aidil-logo.png"
             alt=""
             width={72}
             height={72}
             priority
-            className="app-loader-logo relative h-16 w-16 rounded-2xl object-cover shadow-[0_0_34px_rgba(21,115,209,0.45)]"
+            className="app-loader-logo relative h-16 w-16 rounded-2xl object-cover shadow-lg ring-1 ring-app-border"
           />
         </div>
-        <p className="app-loader-word text-xs font-black uppercase tracking-[0.24em] text-gold-400">AIDIL STORE</p>
-        <div className="h-[2px] w-40 overflow-hidden rounded-full bg-white/10">
-          <div className="app-loader-bar h-full w-full origin-left rounded-full bg-gradient-to-r from-gold-600 via-gold-400 to-mint-400" />
+        <p className="app-loader-word text-xs font-black uppercase tracking-[0.24em] text-app-kicker">
+          AIDIL STORE
+        </p>
+        <div className="h-[3px] w-40 overflow-hidden rounded-full bg-app-inset ring-1 ring-app-border/60">
+          <div className="app-loader-bar h-full w-full origin-left rounded-full bg-brand-gradient" />
         </div>
         <p className="sr-only">Memuat AIDIL STORE</p>
       </div>

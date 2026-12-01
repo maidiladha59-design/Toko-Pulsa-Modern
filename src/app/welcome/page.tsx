@@ -59,70 +59,129 @@ export default function Welcome() {
   const banner = banners[index];
 
   return (
-    <main className="mx-auto max-w-5xl py-4">
-      <div
-        className="overflow-hidden rounded-[2rem] bg-slate-950 text-white shadow-2xl"
-        onTouchStart={handleTouchStart}
-        onTouchEnd={handleTouchEnd}
-      >
-        <div className="relative min-h-[560px]">
-          {banner?.file_url ? (
-            banner.file_type === "pdf" ? (
-              <iframe title={banner.title} src={banner.file_url} className="absolute inset-0 h-full w-full opacity-35" />
-            ) : (
-              <Image src={banner.file_url} alt={banner.title} fill sizes="100vw" className="object-cover opacity-55" />
-            )
-          ) : (
-            <div className="absolute inset-0 bg-gradient-to-br from-gold-700 via-zinc-900 to-slate-950" />
-          )}
-          <div className="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-950/55 to-transparent" />
+    <div className="customer-shell">
+      <div className="mx-auto w-full max-w-5xl animate-page-in space-y-5">
+        <section
+          className="app-hero overflow-hidden rounded-3xl shadow-xl"
+          onTouchStart={handleTouchStart}
+          onTouchEnd={handleTouchEnd}
+        >
+          <div className="relative min-h-[460px] sm:min-h-[540px]">
+            {banner?.file_url ? (
+              <>
+                {banner.file_type === "pdf" ? (
+                  <iframe title={banner.title} src={banner.file_url} className="absolute inset-0 h-full w-full opacity-40" />
+                ) : (
+                  <Image src={banner.file_url} alt={banner.title} fill sizes="100vw" className="object-cover opacity-55" />
+                )}
+                <div className="absolute inset-0 bg-gradient-to-t from-zinc-950 via-zinc-950/65 to-zinc-950/20" />
+              </>
+            ) : null}
 
-          <div className="relative z-10 flex min-h-[560px] flex-col justify-end p-7 sm:p-12">
-            <Image src="/aidil-logo.png" alt="AIDIL STORE" width={56} height={56} className="h-14 w-14 rounded-2xl bg-white p-1 shadow-xl" />
-            <p className="mt-6 text-xs font-black uppercase tracking-[.25em] text-amber-300">SELAMAT DATANG DI AIDIL STORE</p>
-            <h1 className="mt-2 max-w-2xl text-3xl font-black sm:text-5xl">
-              Semua kebutuhan digital dalam satu tempat.
-            </h1>
-            <p className="mt-3 max-w-2xl text-sm leading-6 text-white/75">
-              Nikmati layanan PPOB, produk digital, Top Up saldo otomatis, pembayaran, transaksi, dan berbagai fitur lainnya dalam satu akun AIDIL STORE.
-            </p>
+            <div className="relative z-10 flex min-h-[460px] flex-col justify-end p-6 sm:min-h-[540px] sm:p-10">
+              <Image
+                src="/aidil-logo.png"
+                alt="AIDIL STORE"
+                width={56}
+                height={56}
+                priority
+                className="h-14 w-14 rounded-2xl bg-white object-cover p-1 shadow-lg"
+              />
+              <p className="mt-5 text-xs font-black uppercase tracking-[.22em] text-[color:var(--hero-accent)]">
+                SELAMAT DATANG DI AIDIL STORE
+              </p>
+              <h1 className="mt-2 max-w-2xl text-2xl font-black leading-tight text-[color:var(--hero-text)] sm:text-4xl">
+                Semua kebutuhan digital dalam satu tempat.
+              </h1>
+              <p className="mt-3 max-w-2xl text-sm leading-6 text-[color:var(--hero-text-muted)]">
+                Nikmati layanan PPOB, produk digital, Top Up saldo otomatis, pembayaran, transaksi, dan berbagai fitur lainnya dalam satu akun AIDIL STORE.
+              </p>
 
-            {banner && (
-              <div className="mt-5 max-w-2xl rounded-2xl border border-white/15 bg-white/10 p-4 backdrop-blur-sm">
-                <p className="font-black text-amber-300">{banner.title}</p>
-                {banner.description && <p className="mt-1 text-sm leading-6 text-white/75">{banner.description}</p>}
+              {banner && (
+                <div className="mt-5 max-w-2xl rounded-2xl border border-[color:var(--hero-chip-border)] bg-[color:var(--hero-chip-bg)] p-4 backdrop-blur-sm">
+                  <p className="font-black text-[color:var(--hero-accent)]">{banner.title}</p>
+                  {banner.description && (
+                    <p className="mt-1 text-sm leading-6 text-[color:var(--hero-text-muted)]">{banner.description}</p>
+                  )}
+                </div>
+              )}
+
+              <div className="mt-6 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap">
+                <Link
+                  onClick={goNext}
+                  href="/register"
+                  className="btn-gold inline-flex min-h-[44px] items-center justify-center rounded-xl px-5 py-3 text-sm font-black transition"
+                >
+                  Lanjutkan · Daftar
+                </Link>
+                <Link
+                  onClick={goNext}
+                  href="/login"
+                  className="btn-gold-metal inline-flex min-h-[44px] items-center justify-center rounded-xl px-5 py-3 text-sm font-black transition"
+                >
+                  Lanjutkan · Login
+                </Link>
+                <Link
+                  onClick={goNext}
+                  href="/login"
+                  className="inline-flex min-h-[44px] items-center justify-center rounded-xl border border-[color:var(--hero-chip-border)] bg-[color:var(--hero-chip-bg)] px-5 py-3 text-sm font-bold text-[color:var(--hero-text)] transition hover:brightness-110"
+                >
+                  Skip
+                </Link>
               </div>
-            )}
 
-            <div className="mt-6 flex flex-wrap gap-3">
-              <Link onClick={goNext} href="/register" className="rounded-xl bg-amber-300 px-5 py-3 text-sm font-black text-slate-950">
-                Lanjutkan · Daftar
-              </Link>
-              <Link onClick={goNext} href="/login" className="rounded-xl bg-white px-5 py-3 text-sm font-black text-slate-950">
-                Lanjutkan · Login
-              </Link>
-              <Link onClick={goNext} href="/login" className="rounded-xl border border-white/25 bg-white/5 px-5 py-3 text-sm font-bold text-white">
-                Skip
-              </Link>
+              {banners.length > 1 && (
+                <div className="mt-6 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={prev}
+                    aria-label="Banner sebelumnya"
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-[color:var(--hero-chip-border)] bg-[color:var(--hero-chip-bg)] text-[color:var(--hero-text)] transition hover:brightness-110"
+                  >
+                    <Icon name="arrow_left" size={16} />
+                  </button>
+                  {banners.map((x, i) => (
+                    <button
+                      type="button"
+                      key={x.id}
+                      aria-label={`Slide ${i + 1}`}
+                      onClick={() => setIndex(i)}
+                      className={`h-2 rounded-full transition ${
+                        i === index
+                          ? "w-9 bg-[color:var(--hero-accent)]"
+                          : "w-2 bg-[color:var(--hero-divider)]"
+                      }`}
+                    />
+                  ))}
+                  <button
+                    type="button"
+                    onClick={next}
+                    aria-label="Banner berikutnya"
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-[color:var(--hero-chip-border)] bg-[color:var(--hero-chip-bg)] text-[color:var(--hero-text)] transition hover:brightness-110"
+                  >
+                    <Icon name="arrow_right" size={16} />
+                  </button>
+                </div>
+              )}
+
+              {loading && (
+                <div className="mt-4 flex items-center gap-2 text-xs text-[color:var(--hero-text-muted)]" aria-busy="true">
+                  <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-current border-t-transparent" />
+                  Memuat promosi...
+                </div>
+              )}
             </div>
-
-            {banners.length > 1 && (
-              <div className="mt-6 flex items-center gap-2">
-                <button onClick={prev} aria-label="Banner sebelumnya" className="inline-flex items-center justify-center rounded-full bg-white/10 px-3 py-2 text-sm font-black hover:bg-white/20"><Icon name="arrow_left" size={16} /></button>
-                {banners.map((x, i) => (
-                  <button key={x.id} aria-label={`Slide ${i + 1}`} onClick={() => setIndex(i)} className={`h-2 rounded-full transition ${i === index ? "w-9 bg-amber-300" : "w-2 bg-white/35"}`} />
-                ))}
-                <button onClick={next} aria-label="Banner berikutnya" className="inline-flex items-center justify-center rounded-full bg-white/10 px-3 py-2 text-sm font-black hover:bg-white/20"><Icon name="arrow_right" size={16} /></button>
-              </div>
-            )}
-            {loading && <p className="mt-4 text-xs text-white/70">Memuat promosi...</p>}
           </div>
+        </section>
+
+        <div className="flex justify-center">
+          <RatingBadgeLive />
         </div>
+
+        <p className="text-center text-xs text-app-subtle">
+          Geser banner di HP atau gunakan tombol panah. Konten promosi dapat dikelola admin.
+        </p>
       </div>
-      <div className="mt-4 flex justify-center">
-        <RatingBadgeLive />
-      </div>
-      <p className="mt-4 text-center text-xs text-app-muted">Geser banner di HP atau gunakan tombol panah. Konten promosi dapat dikelola admin.</p>
-    </main>
+    </div>
   );
 }

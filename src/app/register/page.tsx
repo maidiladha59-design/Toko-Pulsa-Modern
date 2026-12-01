@@ -3,8 +3,11 @@
 import Link from "next/link";
 import Image from "next/image";
 import { Suspense, useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import { useRouter, useSearchParams } from "next/navigation";
-import Button from "@/components/Button";
+import Button from "@/components/ui/Button";
+import Input from "@/components/ui/Input";
+import LoadingSkeleton from "@/components/ui/LoadingSkeleton";
 import { humanizeError } from "@/lib/utils";
 import { useToast } from "@/components/ToastProvider";
 import Icon from "@/components/icons/Icon";
@@ -40,45 +43,54 @@ function InfoModal({
   onClose: () => void;
 }) {
   useEffect(() => {
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") onClose();
     }
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [onClose]);
 
-  return (
+  if (typeof document === "undefined") return null;
+
+  return createPortal(
     <div
-      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4"
+      className="fixed inset-0 z-[1000] flex items-center justify-center overflow-y-auto bg-black/60 p-4 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
-        className="max-h-[80vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-zinc-950 p-6 text-white shadow-2xl"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="register-info-modal-title"
+        className="max-h-[85dvh] w-full max-w-lg overflow-y-auto rounded-3xl border border-app-border bg-app-surface p-6 text-app-text shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-4">
-          <h3 className="text-lg font-black text-white">{title}</h3>
+          <h3 id="register-info-modal-title" className="text-lg font-black text-app-text">
+            {title}
+          </h3>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg px-2 py-1 text-sm font-bold text-white/70 hover:bg-white/10"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-app-muted transition hover:bg-app-inset hover:text-app-text"
             aria-label="Tutup"
           >
-            <Icon name="close" size={14} />
+            <Icon name="close" size={18} />
           </button>
         </div>
-        <p className="mt-4 whitespace-pre-line text-sm leading-6 text-white/70">
+        <p className="mt-4 whitespace-pre-line text-sm leading-6 text-app-muted">
           {content}
         </p>
-        <button
-          type="button"
-          onClick={onClose}
-          className="btn-gold-metal mt-6 w-full rounded-xl px-4 py-3 text-sm font-black transition"
-        >
+        <Button type="button" onClick={onClose} className="mt-6 min-h-[44px] w-full">
           Tutup
-        </button>
+        </Button>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }
 
@@ -127,7 +139,7 @@ function RegisterForm() {
     if (otpSent && otpExpiresAt && otpRemaining === 0 && !emailVerified) {
       setOtpSent(false);
       setOtp("");
-      setError("OTP sudah kedaluwarsa. Silakan kirim OTP baru.");
+      setError("Kode OTP sudah kedaluwarsa. Silakan kirim OTP baru.");
     }
   }, [otpSent, otpExpiresAt, otpRemaining, emailVerified]);
 
@@ -179,7 +191,7 @@ function RegisterForm() {
       setEmailVerified(false);
       setOtpExpiresAt(nowValue + (data.expiresIn || 300) * 1000);
       setResendAvailableAt(nowValue + (data.resendAfter || 60) * 1000);
-      toast.show("OTP berhasil dibuat. Untuk development, cek terminal server.", "success");
+      toast.show("Kode OTP telah dikirim ke email Anda.", "success");
     } catch (err: any) {
       const msg = humanizeError(err?.message || "Gagal mengirim OTP.");
       setError(msg);
@@ -193,7 +205,7 @@ function RegisterForm() {
     setError(null);
 
     if (!/^\d{6}$/.test(otp)) {
-      setError("Masukkan OTP 6 digit.");
+      setError("Masukkan kode OTP 6 digit.");
       return;
     }
 
@@ -212,14 +224,14 @@ function RegisterForm() {
       const data = await response.json().catch(() => ({}));
 
       if (!response.ok) {
-        throw new Error(data.message || "OTP tidak valid.");
+        throw new Error(data.message || "Kode OTP tidak valid.");
       }
 
       setEmailVerified(true);
       setOtpSent(false);
       toast.show("Email berhasil diverifikasi.", "success");
     } catch (err: any) {
-      const msg = humanizeError(err?.message || "OTP tidak valid.");
+      const msg = humanizeError(err?.message || "Kode OTP tidak valid.");
       setError(msg);
       toast.show(msg, "error");
     } finally {
@@ -232,7 +244,7 @@ function RegisterForm() {
     setError(null);
 
     if (!emailVerified) {
-      setError("Verifikasi email dengan OTP terlebih dahulu.");
+      setError("Verifikasi email dengan kode OTP terlebih dahulu.");
       return;
     }
 
@@ -242,7 +254,7 @@ function RegisterForm() {
     }
 
     if (!terms) {
-      setError("Centang persetujuan setelah membaca ringkasan ketentuan dan privasi.");
+      setError("Centang persetujuan Ketentuan Layanan dan Kebijakan Privasi.");
       return;
     }
 
@@ -268,7 +280,7 @@ function RegisterForm() {
         throw new Error(data.message || "Pendaftaran gagal.");
       }
 
-      toast.show("Akun berhasil dibuat. Silakan login.", "success");
+      toast.show("Akun berhasil dibuat. Silakan masuk.", "success");
       router.replace("/login");
       router.refresh();
     } catch (err: any) {
@@ -281,159 +293,356 @@ function RegisterForm() {
   }
 
   return (
-    <div className="mx-auto grid max-w-5xl overflow-hidden rounded-[2rem] border border-gold-400/20 bg-zinc-950 shadow-2xl shadow-black/50 animate-page-in md:grid-cols-2">
-      <div className="order-2 p-6 sm:p-9 md:order-1">
-        <div className="mb-6 flex rounded-2xl bg-black p-1 text-sm font-bold">
-          <Link href="/login" className="flex-1 rounded-xl px-4 py-2.5 text-center text-white transition hover:bg-zinc-950">
-            Login
-          </Link>
-          <Link href="/register" className="flex-1 rounded-xl bg-gold-600 px-4 py-2.5 text-center text-white shadow-sm transition hover:bg-gold-700">
-            Daftar
-          </Link>
-        </div>
+    <div className="mx-auto w-full max-w-4xl animate-page-in pb-6">
+      <div className="grid overflow-hidden rounded-3xl border border-app-border bg-app-surface shadow-sm md:grid-cols-2">
+        <div className="order-2 p-6 sm:p-8 md:order-1">
+          <div className="mb-6 grid grid-cols-2 gap-1 rounded-xl border border-app-border bg-app-inset p-1 text-sm font-bold">
+            <Link
+              href="/login"
+              className="flex min-h-[40px] items-center justify-center rounded-lg text-app-muted transition hover:text-app-text"
+            >
+              Masuk
+            </Link>
+            <Link
+              href="/register"
+              aria-current="page"
+              className="flex min-h-[40px] items-center justify-center rounded-lg bg-app-surface text-app-text shadow-sm"
+            >
+              Daftar
+            </Link>
+          </div>
 
-        <div className="mb-6">
-          <p className="text-xs font-black uppercase tracking-[.18em] text-gold-300">AIDIL STORE</p>
-          <h1 className="mt-2 text-2xl font-black text-white sm:text-3xl">Buat akun baru</h1>
-          <p className="mt-2 text-sm leading-6 text-white/65">
-            Yuk buat akun AIDIL STORE dan mulai gunakan berbagai layanan digital dengan mudah.
-          </p>
-        </div>
+          <div className="mb-6">
+            <p className="text-xs font-bold uppercase tracking-widest text-app-kicker">
+              AIDIL STORE
+            </p>
+            <h1 className="mt-1.5 text-2xl font-black tracking-tight text-app-text">
+              Buat akun baru
+            </h1>
+            <p className="mt-1 text-sm leading-6 text-app-muted">
+              Lengkapi data berikut dan verifikasi email Anda dengan kode OTP.
+            </p>
+          </div>
 
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <label className="block">
-            <span className="text-sm font-bold text-white/80">Nama Lengkap</span>
-            <input required value={fullName} onChange={(e) => setFullName(e.target.value)} autoComplete="name" placeholder="Masukkan nama lengkap" className="mt-2 w-full rounded-xl border border-white/15 bg-white/5 px-4 py-3 text-sm text-white outline-none transition placeholder:text-white/55 focus:border-gold-400 focus:bg-white/10 focus:ring-4 focus:ring-gold-400/20" />
-          </label>
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <Input
+              label="Nama Lengkap"
+              required
+              value={fullName}
+              onChange={(e) => setFullName(e.target.value)}
+              autoComplete="name"
+              placeholder="Masukkan nama lengkap"
+            />
 
-          <label className="block">
-            <span className="text-sm font-bold text-white/80">Email</span>
-            <div className="mt-2 flex gap-2">
-              <input type="email" required value={email} onChange={(e) => handleEmailChange(e.target.value)} disabled={emailVerified} autoComplete="email" placeholder="nama@email.com" className="min-w-0 flex-1 rounded-xl border border-white/15 bg-white/5 px-4 py-3 text-sm text-white outline-none transition placeholder:text-white/55 focus:border-gold-400 focus:bg-white/10 focus:ring-4 focus:ring-gold-400/20 disabled:bg-emerald-500/10" />
-              {!emailVerified && (
-                <button type="button" onClick={sendOtp} disabled={sendingOtp || resendRemaining > 0 || !email.trim()} className="btn-gold-metal shrink-0 rounded-xl px-3 py-3 text-xs font-black transition disabled:cursor-not-allowed disabled:opacity-50 sm:px-4">
-                  {sendingOtp ? "Mengirim..." : resendRemaining > 0 ? `${resendRemaining}s` : otpSent ? "Kirim Lagi" : "Kirim OTP"}
-                </button>
-              )}
-            </div>
-            <p className="mt-1.5 text-xs text-white/70">OTP 6 digit berlaku 5 menit.</p>
-          </label>
-
-          {otpSent && !emailVerified && (
-            <div className="rounded-2xl border border-gold-400/25 bg-white/5 p-4">
-              <div className="flex items-center justify-between gap-3">
-                <span className="text-sm font-black text-white">Kode OTP</span>
-                <span className="rounded-full bg-black/40 px-3 py-1 text-xs font-black text-gold-300">{formatTime(otpRemaining)}</span>
+            <div>
+              <label htmlFor="register-email" className="mb-2 block text-sm font-bold text-app-text">
+                Email
+              </label>
+              <div className="flex flex-wrap gap-2">
+                <input
+                  id="register-email"
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => handleEmailChange(e.target.value)}
+                  disabled={emailVerified}
+                  autoComplete="email"
+                  placeholder="nama@email.com"
+                  className="min-w-0 flex-1 rounded-xl border border-app-border bg-app-surface px-4 py-3 text-sm text-app-text outline-none transition placeholder:text-app-subtle focus:border-gold-400 focus:ring-4 focus:ring-gold-400/20 disabled:cursor-not-allowed disabled:bg-app-inset disabled:opacity-75"
+                />
+                {!emailVerified && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    onClick={sendOtp}
+                    loading={sendingOtp}
+                    disabled={sendingOtp || resendRemaining > 0 || !email.trim()}
+                    className="min-h-[44px] shrink-0"
+                  >
+                    {resendRemaining > 0
+                      ? `${resendRemaining} dtk`
+                      : otpSent
+                        ? "Kirim Ulang"
+                        : "Kirim OTP"}
+                  </Button>
+                )}
               </div>
-              <input inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={otp} onChange={(e) => setOtp(e.target.value.replace(/\D/g, "").slice(0, 6))} placeholder="000000" className="mt-3 w-full rounded-xl border border-gold-400/30 bg-white/5 px-4 py-3 text-center text-2xl font-black text-white tracking-[.45em] outline-none focus:border-gold-400 focus:ring-4 focus:ring-gold-400/20" />
-              <button type="button" onClick={verifyOtp} disabled={verifyingOtp || otp.length !== 6} className="btn-gold-metal mt-3 w-full rounded-xl px-4 py-3 text-sm font-black transition disabled:cursor-not-allowed disabled:opacity-50">
-                {verifyingOtp ? "Memverifikasi..." : "Verifikasi OTP"}
-              </button>
-              <p className="mt-2 text-center text-xs text-white/65">Resend tersedia {resendRemaining > 0 ? `dalam ${resendRemaining} detik` : "sekarang"}.</p>
+              <p className="mt-1.5 text-xs text-app-subtle">
+                Kode OTP 6 digit berlaku selama 5 menit.
+              </p>
             </div>
-          )}
 
-          {emailVerified && (
-            <div className="flex items-center justify-between rounded-2xl border border-emerald-400/30 bg-emerald-500/10 px-4 py-3">
-              <div>
-                <p className="inline-flex items-center gap-1.5 text-sm font-black text-emerald-200"><Icon name="check" size={16} /> Email terverifikasi</p>
-                <p className="mt-1 text-xs text-emerald-300">Email ini sudah berhasil diverifikasi.</p>
-              </div>
-              <button type="button" onClick={() => { setEmailVerified(false); setEmail(""); resetEmailVerification(); }} className="text-xs font-bold text-emerald-300 hover:underline">Ganti</button>
-            </div>
-          )}
-
-          <label className="block">
-            <span className="text-sm font-bold text-white/80">Nomor WhatsApp</span>
-            <input required value={phone} onChange={(e) => setPhone(e.target.value)} inputMode="tel" placeholder="08xxxxxxxxxx" className="mt-2 w-full rounded-xl border border-white/15 bg-white/5 px-4 py-3 text-sm text-white outline-none transition placeholder:text-white/55 focus:border-gold-400 focus:bg-white/10 focus:ring-4 focus:ring-gold-400/20" />
-          </label>
-
-          <label className="block">
-            <span className="text-sm font-bold text-white/80">Password</span>
-            <span className="relative mt-2 block">
-              <input type={showPassword ? "text" : "password"} required value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" placeholder="Minimal 6 karakter" className="w-full rounded-xl border border-white/15 bg-white/5 px-4 py-3 pr-20 text-sm text-white outline-none transition placeholder:text-white/55 focus:border-gold-400 focus:bg-white/10 focus:ring-4 focus:ring-gold-400/20" />
-              <button type="button" onClick={() => setShowPassword((v) => !v)} aria-label={showPassword ? "Sembunyikan password" : "Lihat password"} aria-pressed={showPassword} className="absolute right-2 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-lg text-white/75 transition hover:bg-white/10 hover:text-gold-300"><svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>{showPassword ? <><path d="M3 3l18 18" strokeLinecap="round" /><path d="M10.6 6.2A9.9 9.9 0 0 1 12 6c5 0 9 4.5 9 6 0 .7-.6 1.9-1.7 3.1M6.4 8.1C4.1 9.7 3 11.4 3 12c0 1.5 4 6 9 6 1.6 0 3-.4 4.2-1" strokeLinecap="round" strokeLinejoin="round" /><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2" /></> : <><path d="M3 12c0-1.5 4-6 9-6s9 4.5 9 6-4 6-9 6-9-4.5-9-6Z" strokeLinejoin="round" /><circle cx="12" cy="12" r="2.6" /></>}</svg></button>
-            </span>
-          </label>
-
-          <div className="rounded-2xl border border-gold-400/25 bg-white/5 p-4">
-            <div className="flex items-center justify-between gap-3">
-              <b className="inline-flex items-center gap-1.5 text-sm text-white"><Icon name="clipboard" size={16} /> Ketentuan Layanan</b>
-              <button
-                type="button"
-                onClick={() => setActiveModal("terms")}
-                className="text-xs font-black text-gold-300 hover:text-gold-200 hover:underline"
-              >
-                Baca selengkapnya
-              </button>
-            </div>
-            <p className="mt-2 text-xs leading-5 text-white/60">{TERMS_SHORT}</p>
-          </div>
-
-          <div className="rounded-2xl border border-gold-400/25 bg-white/5 p-4">
-            <div className="flex items-center justify-between gap-3">
-              <b className="inline-flex items-center gap-1.5 text-sm text-white"><Icon name="lock" size={16} /> Kebijakan Privasi</b>
-              <button
-                type="button"
-                onClick={() => setActiveModal("privacy")}
-                className="text-xs font-black text-gold-300 hover:text-gold-200 hover:underline"
-              >
-                Baca selengkapnya
-              </button>
-            </div>
-            <p className="mt-2 text-xs leading-5 text-white/60">{PRIV_SHORT}</p>
-          </div>
-
-          <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-white/15 bg-white/5 p-3 text-xs text-white/70 transition hover:border-gold-400/50">
-            <input type="checkbox" checked={terms} onChange={(e) => setTerms(e.target.checked)} className="mt-0.5 h-4 w-4 accent-gold-500" />
-            <span className="leading-5">Saya menyetujui ringkasan Ketentuan Layanan dan Kebijakan Privasi AIDIL STORE.</span>
-          </label>
-
-          {error && <div className="animate-page-in rounded-xl border border-red-400/30 bg-red-500/10 px-4 py-3 text-sm font-medium text-red-300">{error}</div>}
-
-          <Button type="submit" loading={loading} disabled={!emailVerified || loading} className="w-full">DAFTAR</Button>
-        </form>
-
-        <div className="mt-7 rounded-2xl border border-gold-400/20 bg-white/5 p-5">
-          <p className="text-sm font-black text-white">Sudah punya akun?</p>
-          <p className="mt-1 text-xs leading-5 text-white/60">Tidak perlu membuat akun baru. Silakan login menggunakan email dan password yang sudah terdaftar.</p>
-          <Link href="/login" className="btn-gold-metal mt-4 flex w-full items-center justify-center rounded-xl px-4 py-3 text-sm font-black transition">Login</Link>
-        </div>
-      </div>
-
-      <div className="relative order-1 hidden overflow-hidden bg-gradient-to-br from-black via-zinc-950 to-zinc-950 p-10 text-white md:order-2 md:block">
-        <div className="absolute -right-20 -top-20 h-64 w-64 rounded-full bg-gold-400/20 blur-3xl" />
-        <div className="absolute -bottom-24 -left-16 h-64 w-64 rounded-full bg-gold-500/25 blur-3xl" />
-        <div className="relative z-10 flex h-full flex-col justify-between">
-          <div>
-            <div className="flex items-center gap-3"><Image src="/aidil-logo.png" alt="Aidil Store" width={56} height={56} className="h-14 w-14 rounded-2xl bg-white p-2 shadow-xl" /><div><p className="text-sm font-black tracking-wide">AIDIL STORE</p><p className="text-xs text-gold-200">Solusi Digital</p></div></div>
-            <p className="mt-10 text-xs font-black uppercase tracking-[.22em] text-gold-200">MULAI SEKARANG</p>
-            <h2 className="mt-3 text-4xl font-black leading-tight">Buat akun dan <span className="text-gold-200">nikmati kemudahannya.</span></h2>
-            <p className="mt-5 text-sm leading-6 text-zinc-300">Dengan akun AIDIL STORE, Anda dapat mengakses berbagai layanan digital dalam satu tempat.</p>
-          </div>
-          <div className="mt-10 rounded-2xl border border-white/10 bg-white/5 p-5 backdrop-blur-sm">
-            <p className="inline-flex items-center gap-1.5 text-sm font-black text-gold-200"><Icon name="book" size={16} /> Panduan Pendaftaran</p>
-            <div className="mt-4 space-y-4">
-              <div className="flex gap-3"><span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gold-600 text-xs font-black text-white">1</span><div><p className="text-sm font-bold text-white">Isi data akun</p><p className="mt-1 text-xs leading-5 text-zinc-400">Masukkan nama, email, nomor WhatsApp dan password.</p></div></div>
-              <div className="flex gap-3"><span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gold-600 text-xs font-black text-white">2</span><div><p className="text-sm font-bold text-white">Verifikasi email</p><p className="mt-1 text-xs leading-5 text-zinc-400">Masukkan OTP 6 digit yang berlaku selama 5 menit.</p></div></div>
-              <div className="flex gap-3">
-                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gold-600 text-xs font-black text-white">3</span>
-                <div>
-                  <p className="text-sm font-bold text-white">Selesai &amp; login</p>
-                  <p className="mt-1 text-xs leading-5 text-zinc-400">Akun langsung aktif dan siap digunakan.</p>
+            {otpSent && !emailVerified && (
+              <div className="rounded-2xl border border-app-border bg-app-inset p-4">
+                <div className="flex items-center justify-between gap-3">
+                  <label htmlFor="register-otp" className="text-sm font-bold text-app-text">
+                    Kode OTP Email
+                  </label>
+                  <span className="rounded-full bg-app-surface px-2.5 py-0.5 text-xs font-bold tabular-nums text-app-kicker">
+                    {formatTime(otpRemaining)}
+                  </span>
                 </div>
+                <input
+                  id="register-otp"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  value={otp}
+                  onChange={(e) => setOtp(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                  placeholder="000000"
+                  className="mt-3 w-full rounded-xl border border-app-border bg-app-surface px-4 py-3 text-center text-2xl font-black tracking-[0.4em] tabular-nums text-app-text outline-none transition placeholder:text-app-subtle focus:border-gold-400 focus:ring-4 focus:ring-gold-400/20"
+                />
+                <Button
+                  type="button"
+                  onClick={verifyOtp}
+                  loading={verifyingOtp}
+                  disabled={verifyingOtp || otp.length !== 6}
+                  className="mt-3 min-h-[44px] w-full"
+                >
+                  Verifikasi OTP
+                </Button>
+                <p className="mt-2 text-center text-xs text-app-subtle">
+                  {resendRemaining > 0
+                    ? `Kirim ulang tersedia dalam ${resendRemaining} detik.`
+                    : "Belum menerima kode? Cek folder spam atau kirim ulang."}
+                </p>
+              </div>
+            )}
+
+            {emailVerified && (
+              <div className="flex items-center justify-between gap-3 rounded-2xl border border-success-500/30 bg-success-500/10 px-4 py-3">
+                <div className="min-w-0">
+                  <p className="inline-flex items-center gap-1.5 text-sm font-bold text-success-700 dark:text-success-300">
+                    <Icon name="check_circle" size={16} /> Email terverifikasi
+                  </p>
+                  <p className="mt-0.5 truncate text-xs text-success-700/80 dark:text-success-300/80">
+                    {email}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEmailVerified(false);
+                    setEmail("");
+                    resetEmailVerification();
+                  }}
+                  className="min-h-[36px] shrink-0 rounded-lg px-2.5 text-xs font-bold text-success-700 transition hover:bg-success-500/15 dark:text-success-300"
+                >
+                  Ganti
+                </button>
+              </div>
+            )}
+
+            <Input
+              label="Nomor WhatsApp"
+              required
+              value={phone}
+              onChange={(e) => setPhone(e.target.value)}
+              inputMode="tel"
+              placeholder="08xxxxxxxxxx"
+            />
+
+            <div>
+              <label htmlFor="register-password" className="mb-2 block text-sm font-bold text-app-text">
+                Password
+              </label>
+              <div className="relative">
+                <input
+                  id="register-password"
+                  type={showPassword ? "text" : "password"}
+                  required
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  autoComplete="new-password"
+                  placeholder="Minimal 6 karakter"
+                  className="w-full rounded-xl border border-app-border bg-app-surface px-4 py-3 pr-12 text-sm text-app-text outline-none transition placeholder:text-app-subtle focus:border-gold-400 focus:ring-4 focus:ring-gold-400/20"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-label={showPassword ? "Sembunyikan password" : "Lihat password"}
+                  aria-pressed={showPassword}
+                  className="absolute right-1.5 top-1/2 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-lg text-app-muted transition hover:bg-app-inset hover:text-app-text"
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    className="h-5 w-5"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    aria-hidden
+                  >
+                    {showPassword ? (
+                      <>
+                        <path d="M3 3l18 18" strokeLinecap="round" />
+                        <path
+                          d="M10.6 6.2A9.9 9.9 0 0 1 12 6c5 0 9 4.5 9 6 0 .7-.6 1.9-1.7 3.1M6.4 8.1C4.1 9.7 3 11.4 3 12c0 1.5 4 6 9 6 1.6 0 3-.4 4.2-1"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                        <path d="M9.9 9.9a3 3 0 0 0 4.2 4.2" />
+                      </>
+                    ) : (
+                      <>
+                        <path d="M3 12c0-1.5 4-6 9-6s9 4.5 9 6-4 6-9 6-9-4.5-9-6Z" strokeLinejoin="round" />
+                        <circle cx="12" cy="12" r="2.6" />
+                      </>
+                    )}
+                  </svg>
+                </button>
               </div>
             </div>
+
+            <div className="space-y-3 rounded-2xl border border-app-border bg-app-inset p-4">
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-app-text">Ketentuan Layanan</span>
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal("terms")}
+                    className="text-xs font-bold text-app-kicker hover:underline"
+                  >
+                    Baca selengkapnya
+                  </button>
+                </div>
+                <p className="mt-1 text-xs leading-5 text-app-subtle">{TERMS_SHORT}</p>
+              </div>
+
+              <div className="border-t border-app-border pt-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-app-text">Kebijakan Privasi</span>
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal("privacy")}
+                    className="text-xs font-bold text-app-kicker hover:underline"
+                  >
+                    Baca selengkapnya
+                  </button>
+                </div>
+                <p className="mt-1 text-xs leading-5 text-app-subtle">{PRIV_SHORT}</p>
+              </div>
+            </div>
+
+            <label className="flex min-h-[44px] cursor-pointer items-start gap-3 rounded-xl border border-app-border bg-app-surface px-3.5 py-3 text-xs text-app-muted transition hover:border-gold-400/50">
+              <input
+                type="checkbox"
+                checked={terms}
+                onChange={(e) => setTerms(e.target.checked)}
+                className="mt-0.5 h-4 w-4 shrink-0 accent-gold-400"
+              />
+              <span className="leading-5">
+                Saya menyetujui Ketentuan Layanan dan Kebijakan Privasi AIDIL STORE.
+              </span>
+            </label>
+
+            {error && (
+              <div
+                role="alert"
+                className="rounded-xl border border-danger-500/30 bg-danger-500/10 px-4 py-3 text-sm font-medium text-danger-600 dark:text-danger-400"
+              >
+                {error}
+              </div>
+            )}
+
+            <Button
+              type="submit"
+              loading={loading}
+              disabled={!emailVerified || loading}
+              className="min-h-[44px] w-full"
+            >
+              Daftar
+            </Button>
+          </form>
+
+          <div className="mt-6 border-t border-app-border pt-5 text-center">
+            <p className="text-sm text-app-muted">
+              Sudah punya akun?{" "}
+              <Link href="/login" className="font-bold text-app-kicker hover:underline">
+                Masuk di sini
+              </Link>
+            </p>
           </div>
         </div>
+
+        <aside className="app-hero order-1 hidden flex-col justify-between p-8 md:order-2 md:flex">
+          <div>
+            <div className="flex items-center gap-3">
+              <Image
+                src="/aidil-logo.png"
+                alt="AIDIL STORE"
+                width={48}
+                height={48}
+                className="h-12 w-12 rounded-xl object-cover shadow-sm"
+              />
+              <div>
+                <p className="text-sm font-black tracking-wide text-[color:var(--hero-text)]">
+                  AIDIL STORE
+                </p>
+                <p className="text-xs font-medium text-[color:var(--hero-text-muted)]">
+                  Solusi Digital &amp; PPOB
+                </p>
+              </div>
+            </div>
+
+            <p className="mt-8 text-xs font-bold uppercase tracking-widest text-[color:var(--hero-accent)]">
+              Mulai Sekarang
+            </p>
+            <h2 className="mt-2 text-3xl font-black leading-tight tracking-tight text-[color:var(--hero-text)]">
+              Buat akun dan nikmati transaksi otomatis.
+            </h2>
+            <p className="mt-3 text-sm leading-6 text-[color:var(--hero-text-muted)]">
+              Satu akun untuk pulsa, paket data, tagihan PPOB, produk digital, dan saldo wallet.
+            </p>
+          </div>
+
+          <div className="mt-8 rounded-2xl border border-[color:var(--hero-chip-border)] bg-[color:var(--hero-chip-bg)] p-5">
+            <p className="inline-flex items-center gap-2 text-sm font-bold text-[color:var(--hero-accent)]">
+              <Icon name="book" size={16} /> Langkah Pendaftaran
+            </p>
+            <ol className="mt-3 space-y-3 text-xs leading-5 text-[color:var(--hero-text-muted)]">
+              <li className="flex items-start gap-2.5">
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-[color:var(--hero-chip-border)] text-[11px] font-bold text-[color:var(--hero-text)]">
+                  1
+                </span>
+                <span>Isi nama lengkap dan alamat email aktif Anda.</span>
+              </li>
+              <li className="flex items-start gap-2.5">
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-[color:var(--hero-chip-border)] text-[11px] font-bold text-[color:var(--hero-text)]">
+                  2
+                </span>
+                <span>Kirim dan masukkan kode OTP 6 digit dari email.</span>
+              </li>
+              <li className="flex items-start gap-2.5">
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-[color:var(--hero-chip-border)] text-[11px] font-bold text-[color:var(--hero-text)]">
+                  3
+                </span>
+                <span>Lengkapi nomor WhatsApp, password, lalu selesaikan pendaftaran.</span>
+              </li>
+            </ol>
+          </div>
+        </aside>
       </div>
+
+      {activeModal && (
+        <InfoModal
+          title={activeModal === "terms" ? "Ketentuan Layanan" : "Kebijakan Privasi"}
+          content={activeModal === "terms" ? TERMS_FULL : PRIV_FULL}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
     </div>
   );
 }
 
 export default function RegisterPage() {
   return (
-    <Suspense fallback={<div className="flex min-h-screen items-center justify-center text-sm text-app-muted">Memuat...</div>}>
+    <Suspense
+      fallback={
+        <div className="mx-auto w-full max-w-4xl">
+          <LoadingSkeleton rows={6} />
+        </div>
+      }
+    >
       <RegisterForm />
     </Suspense>
   );

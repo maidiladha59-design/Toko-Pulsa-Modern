@@ -1,7 +1,8 @@
 "use client";
+
 import Link from "next/link";
 import Image from "next/image";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import { useToast } from "./ToastProvider";
@@ -38,12 +39,10 @@ type DrawerProfile = {
 
 type DrawerBadges = Record<UserBadgeKey, number>;
 
-// Kunci sama dengan halaman Profil agar tombol mata konsisten di kedua tempat.
 const BALANCE_HIDDEN_KEY = "aidilstore_balance_hidden";
 const EMPTY_BADGES: DrawerBadges = { notifications: 0, orders: 0, support: 0 };
 const EMPTY_DRAWER_PROFILE: DrawerProfile = { kycStatus: null, balance: null, transactions: null };
 
-// [href, nama ikon registry, label] — label tidak boleh mengandung emoji.
 const ACCOUNT_LINKS: [string, string, string][] = [
   ["/profile", "user", "Profil Saya"],
   ["/wallet", "wallet", "Saldo & Top Up"],
@@ -89,12 +88,22 @@ export default function Navbar({
   logoLight?: string;
   logoDark?: string;
   navSettings: BottomNavSettings;
-  /** Diperiksa di server dari public.profiles.role agar menu Panel Admin tidak hanya bergantung UI. */
   isAdmin?: boolean;
 }) {
   const pathname = usePathname();
-  if (pathname === "/login" || pathname === "/register" || pathname === "/admin-login" || pathname.startsWith("/admin")) return null;
-  return <NavbarContent scanQrisEnabled={scanQrisEnabled} brandName={brandName} logoLight={logoLight} logoDark={logoDark} navSettings={navSettings} isAdmin={isAdmin} />;
+  if (pathname === "/login" || pathname === "/register" || pathname === "/admin-login" || pathname.startsWith("/admin")) {
+    return null;
+  }
+  return (
+    <NavbarContent
+      scanQrisEnabled={scanQrisEnabled}
+      brandName={brandName}
+      logoLight={logoLight}
+      logoDark={logoDark}
+      navSettings={navSettings}
+      isAdmin={isAdmin}
+    />
+  );
 }
 
 function NavbarContent({
@@ -113,8 +122,17 @@ function NavbarContent({
   isAdmin: boolean;
 }) {
   const pathname = usePathname();
-  const supabase = createClient(), router = useRouter(), toast = useToast();
-  const [profile, setProfile] = useState<Profile | null>(null), [avatarUrl, setAvatarUrl] = useState<string | null>(null), [loading, setLoading] = useState(true), [menuOpen, setMenuOpen] = useState(false), [accountOpen, setAccountOpen] = useState(false), [offline, setOffline] = useState(false);
+  const supabase = createClient();
+  const router = useRouter();
+  const toast = useToast();
+  const accountMenuRef = useRef<HTMLDivElement>(null);
+
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [offline, setOffline] = useState(false);
   const [drawerProfile, setDrawerProfile] = useState<DrawerProfile>(EMPTY_DRAWER_PROFILE);
   const [drawerBadges, setDrawerBadges] = useState<DrawerBadges>(EMPTY_BADGES);
   const [balanceHidden, setBalanceHidden] = useState(false);
@@ -137,18 +155,22 @@ function NavbarContent({
   }, [supabase]);
 
   useEffect(() => {
-    const goOnline = () => setOffline(false), goOffline = () => setOffline(true);
+    const goOnline = () => setOffline(false);
+    const goOffline = () => setOffline(true);
     setOffline(!navigator.onLine);
     window.addEventListener("online", goOnline);
     window.addEventListener("offline", goOffline);
-    return () => { window.removeEventListener("online", goOnline); window.removeEventListener("offline", goOffline); };
+    return () => {
+      window.removeEventListener("online", goOnline);
+      window.removeEventListener("offline", goOffline);
+    };
   }, []);
 
   useEffect(() => {
     try {
       setBalanceHidden(window.localStorage.getItem(BALANCE_HIDDEN_KEY) === "1");
     } catch {
-      // Mode privat / storage diblokir: saldo tetap tampil.
+      // Abaikan bila storage diblokir
     }
   }, []);
 
@@ -156,6 +178,24 @@ function NavbarContent({
     setMenuOpen(false);
     setAccountOpen(false);
   }, [pathname]);
+
+  useEffect(() => {
+    if (!accountOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (accountMenuRef.current && !accountMenuRef.current.contains(event.target as Node)) {
+        setAccountOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setAccountOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [accountOpen]);
 
   async function logout() {
     setAccountOpen(false);
@@ -183,8 +223,6 @@ function NavbarContent({
     return () => window.removeEventListener("aidil:avatar-updated", onAvatarUpdated);
   }, []);
 
-  // NotificationBell sudah menghitung unread dari /api/notifications; badge drawer
-  // ikut event itu supaya tidak menambah polling baru.
   useEffect(() => {
     const onNotifications = (event: Event) => {
       const detail = (event as CustomEvent<{ unread?: number }>).detail;
@@ -196,8 +234,6 @@ function NavbarContent({
     return () => window.removeEventListener("aidil:notifications-updated", onNotifications);
   }, []);
 
-  // Data kartu profil & badge dimuat saat drawer dibuka saja: ringan (satu baris
-  // atau head-count) dan tidak menambah query di setiap halaman.
   useEffect(() => {
     if (!profile) {
       setDrawerProfile(EMPTY_DRAWER_PROFILE);
@@ -238,14 +274,12 @@ function NavbarContent({
       try {
         window.localStorage.setItem(BALANCE_HIDDEN_KEY, next ? "1" : "0");
       } catch {
-        // Pilihan tetap berlaku di sesi ini walau tidak bisa disimpan.
+        // Abaikan bila storage diblokir
       }
       return next;
     });
   }
 
-  // Item login-only disembunyikan sampai profil termuat; bila semuanya
-  // login-only, nav tetap tampil agar tidak kosong di halaman publik.
   const allowedBottomItems = visibleBottomNavItems(navSettings, { loggedIn: Boolean(profile) });
   const resolvedNavSettings: BottomNavSettings = {
     ...navSettings,
@@ -255,8 +289,6 @@ function NavbarContent({
         : navSettings.items.filter((item) => item.visible),
   };
 
-  // Menu hamburger memakai data tunggal dari src/config/user-menu.ts; hanya
-  // item yang boleh tampil (login/izin/fitur) yang dikirim ke drawer.
   const visibleGroups = useMemo(
     () =>
       filterUserMenuGroups(USER_MENU_GROUPS, {
@@ -305,7 +337,7 @@ function NavbarContent({
         type="button"
         onClick={() => setMenuOpen(false)}
         aria-label="Tutup menu"
-        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white/10 text-white transition hover:bg-white/20"
+        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/10 text-white transition hover:bg-white/20"
       >
         <Icon name="close" size={18} />
       </button>
@@ -343,7 +375,7 @@ function NavbarContent({
         type="button"
         onClick={toggleBalance}
         aria-label={balanceHidden ? "Tampilkan saldo" : "Sembunyikan saldo"}
-        className="absolute right-2 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-xl text-app-muted transition hover:bg-app-inset hover:text-app-text"
+        className="absolute right-2 top-1/2 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-xl text-app-muted transition hover:bg-app-inset hover:text-app-text"
       >
         <EyeToggle hidden={balanceHidden} />
       </button>
@@ -371,7 +403,7 @@ function NavbarContent({
     <button
       type="button"
       onClick={logout}
-      className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm font-bold text-danger-600 transition hover:bg-danger-500/10 dark:text-danger-400"
+      className="flex min-h-[44px] w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm font-bold text-danger-600 transition hover:bg-danger-500/10 dark:text-danger-400"
     >
       <Icon name="logout" size={18} />
       Keluar
@@ -380,11 +412,16 @@ function NavbarContent({
 
   return (
     <>
-      {offline && <div role="alert" className="fixed inset-x-0 top-0 z-[100] flex items-center justify-center gap-2 bg-danger-600 px-4 py-2 text-center text-xs font-black text-white shadow-lg"><Icon name="signal_off" size={14} />Koneksi internet terputus</div>}
+      {offline && (
+        <div role="alert" className="fixed inset-x-0 top-0 z-[100] flex items-center justify-center gap-2 bg-danger-600 px-4 py-2 text-center text-xs font-black text-white shadow-lg">
+          <Icon name="signal_off" size={14} />
+          Koneksi internet terputus
+        </div>
+      )}
       <header className="sticky top-0 z-50 border-b border-app-border bg-app-bg/90 text-app-text shadow-sm backdrop-blur-xl">
         <div className="mx-auto flex max-w-7xl items-center gap-3 px-4 py-3 sm:px-6">
           <Link href="/" className="group flex shrink-0 items-center gap-3">
-            <span className="flex h-11 w-11 overflow-hidden rounded-2xl bg-black shadow-lg shadow-zinc-950/20 ring-1 ring-gold-400/50 transition group-hover:scale-105">
+            <span className="flex h-11 w-11 overflow-hidden rounded-2xl bg-zinc-950 shadow-md ring-1 ring-app-border transition group-hover:scale-105">
               <Image src={brandLightLogo} alt={`Logo ${brand}`} width={44} height={44} priority className={`h-full w-full object-cover${logoDark ? " dark:hidden" : ""}`} />
               {logoDark ? (
                 <Image src={logoDark} alt={`Logo ${brand}`} width={44} height={44} className="hidden h-full w-full object-cover dark:block" />
@@ -397,28 +434,46 @@ function NavbarContent({
               ) : null}
             </span>
           </Link>
-          <nav className="ml-auto hidden items-center gap-1 lg:flex">
+
+          <nav aria-label="Navigasi desktop" className="ml-auto hidden items-center gap-1 lg:flex">
             <Link href="/" className={`nav-link ${pathname === "/" ? "nav-link-active" : ""}`}>Beranda</Link>
+            <Link href="/layanan" className={`nav-link ${pathname.startsWith("/layanan") || pathname.startsWith("/ppob") ? "nav-link-active" : ""}`}>Layanan</Link>
             {profile && <Link href="/dashboard" className={`nav-link ${pathname === "/dashboard" ? "nav-link-active" : ""}`}>Dashboard</Link>}
             {profile && <Link href="/wallet" className={`nav-link ${pathname.startsWith("/wallet") ? "nav-link-active" : ""}`}>Saldo</Link>}
             {profile && <Link href="/orders" className={`nav-link ${pathname.startsWith("/orders") ? "nav-link-active" : ""}`}>Pesanan</Link>}
             {profile && <Link href="/diskusi" className={`nav-link ${pathname.startsWith("/diskusi") ? "nav-link-active" : ""}`}>Diskusi</Link>}
-            <Link href="/calculator" className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-sm font-black text-app-kicker transition ${pathname === "/calculator" ? "bg-gold-400/20" : "bg-gold-400/10 hover:bg-gold-400/20"}`}><Icon name="calculator" size={16} />Kalkulator</Link>
+            <Link
+              href="/calculator"
+              className={`nav-link inline-flex items-center gap-1.5 ${pathname === "/calculator" ? "nav-link-active" : ""}`}
+            >
+              <Icon name="calculator" size={15} />
+              Kalkulator
+            </Link>
           </nav>
+
           <div className="ml-auto flex shrink-0 items-center gap-2 lg:ml-0">
             {profile && <NotificationBell />}
             <ThemeToggle />
             {loading ? (
-              <Skeleton className="h-10 w-24 rounded-xl" />
+              <Skeleton className="h-11 w-24 rounded-xl" />
             ) : profile ? (
-              <div className="relative hidden sm:block">
-                <button onClick={() => setAccountOpen((v) => !v)} className="flex items-center gap-2 rounded-xl border border-app-border bg-app-surface px-2 py-1.5 transition hover:bg-app-inset">
-                  <UserAvatar size={32} src={avatarUrl} name={name} ring={false} />
+              <div ref={accountMenuRef} className="relative hidden sm:block">
+                <button
+                  type="button"
+                  onClick={() => setAccountOpen((v) => !v)}
+                  aria-expanded={accountOpen}
+                  aria-haspopup="menu"
+                  className="flex h-11 items-center gap-2 rounded-xl border border-app-border bg-app-surface px-2.5 transition hover:bg-app-inset"
+                >
+                  <UserAvatar size={30} src={avatarUrl} name={name} ring={false} />
                   <span className="max-w-[110px] truncate text-sm font-bold text-app-text">{name}</span>
                   <span className="text-app-subtle"><Icon name="chevron_down" size={14} /></span>
                 </button>
                 {accountOpen && (
-                  <div className="absolute right-0 mt-2 w-60 overflow-hidden rounded-2xl border border-app-border bg-app-surface p-2 shadow-2xl">
+                  <div
+                    role="menu"
+                    className="absolute right-0 mt-2 w-60 overflow-hidden rounded-2xl border border-app-border bg-app-surface p-2 shadow-2xl"
+                  >
                     <div className="flex items-center gap-3 border-b border-app-border px-3 py-3">
                       <UserAvatar size={40} src={avatarUrl} name={name} />
                       <span className="min-w-0 flex-1">
@@ -427,20 +482,66 @@ function NavbarContent({
                       </span>
                     </div>
                     {ACCOUNT_LINKS.map(([href, icon, label]) => (
-                      <Link key={href} href={href} onClick={() => setAccountOpen(false)} className="mt-1 flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-bold text-app-muted transition hover:bg-app-accent-soft hover:text-app-text"><Icon name={icon} size={16} />{label}</Link>
+                      <Link
+                        key={href}
+                        href={href}
+                        role="menuitem"
+                        onClick={() => setAccountOpen(false)}
+                        className="mt-1 flex min-h-[40px] items-center gap-2.5 rounded-xl px-3 py-2 text-sm font-bold text-app-muted transition hover:bg-app-accent-soft hover:text-app-text"
+                      >
+                        <Icon name={icon} size={16} />
+                        {label}
+                      </Link>
                     ))}
-                    {isAdmin && <Link href="/admin" onClick={() => setAccountOpen(false)} className="mt-1 flex items-center gap-2.5 rounded-xl bg-gold-400/10 px-3 py-2.5 text-sm font-black text-app-kicker"><Icon name="tools" size={16} />Panel Admin</Link>}
-                    <button onClick={logout} className="mt-1 flex w-full items-center gap-2.5 rounded-xl border-t border-app-border px-3 py-2.5 text-left text-sm font-black text-danger-600 transition hover:bg-danger-500/10 dark:text-danger-400"><Icon name="logout" size={16} />Keluar</button>
+                    {isAdmin && (
+                      <Link
+                        href="/admin"
+                        role="menuitem"
+                        onClick={() => setAccountOpen(false)}
+                        className="mt-1 flex min-h-[40px] items-center gap-2.5 rounded-xl bg-app-accent-soft px-3 py-2 text-sm font-black text-app-kicker"
+                      >
+                        <Icon name="tools" size={16} />
+                        Panel Admin
+                      </Link>
+                    )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={logout}
+                      className="mt-1 flex min-h-[40px] w-full items-center gap-2.5 rounded-xl border-t border-app-border px-3 py-2 text-left text-sm font-black text-danger-600 transition hover:bg-danger-500/10 dark:text-danger-400"
+                    >
+                      <Icon name="logout" size={16} />
+                      Keluar
+                    </button>
                   </div>
                 )}
               </div>
             ) : (
               <>
-                <Link href="/login" className="hidden rounded-xl border border-app-border px-4 py-2.5 text-sm font-black text-app-text transition hover:border-gold-400/60 hover:text-app-kicker sm:block">Masuk</Link>
-                <Link href="/register" className="btn-gold-metal hidden rounded-xl px-4 py-2.5 text-sm font-black transition sm:block">Daftar</Link>
+                <Link
+                  href="/login"
+                  className="hidden min-h-[44px] items-center rounded-xl border border-app-border px-4 text-sm font-black text-app-text transition hover:border-gold-400/60 hover:text-app-kicker sm:inline-flex"
+                >
+                  Masuk
+                </Link>
+                <Link
+                  href="/register"
+                  className="btn-gold-metal hidden min-h-[44px] items-center rounded-xl px-4 text-sm font-black transition sm:inline-flex"
+                >
+                  Daftar
+                </Link>
               </>
             )}
-            <button className={`${HEADER_ICON_BUTTON} lg:hidden`} onClick={() => setMenuOpen((v) => !v)} aria-label={menuOpen ? "Tutup menu" : "Buka menu"} aria-expanded={menuOpen} aria-controls="user-menu-drawer"><Icon name={menuOpen ? "close" : "menu"} size={18} /></button>
+            <button
+              type="button"
+              className={`${HEADER_ICON_BUTTON} lg:hidden`}
+              onClick={() => setMenuOpen((v) => !v)}
+              aria-label={menuOpen ? "Tutup menu" : "Buka menu"}
+              aria-expanded={menuOpen}
+              aria-controls="user-menu-drawer"
+            >
+              <Icon name={menuOpen ? "close" : "menu"} size={18} />
+            </button>
           </div>
         </div>
       </header>
