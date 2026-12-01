@@ -12,10 +12,22 @@ import type { ReactNode } from "react";
 //     <CardFooter>...aksi...</CardFooter>
 //   </Card>
 // Semua bagian opsional. Untuk kartu besar (pembayaran/hero) beri className="p-6 sm:p-8".
+// Prop id opsional dipakai untuk anchor link, misalnya <Card id="favorit">.
 
-export function Card({ className = "", children }: { className?: string; children: ReactNode }) {
+export function Card({
+  id,
+  className = "",
+  children,
+}: {
+  id?: string;
+  className?: string;
+  children: ReactNode;
+}) {
   return (
-    <div className={`rounded-3xl border border-app-border bg-app-surface p-5 shadow-sm ${className}`}>
+    <div
+      id={id}
+      className={`rounded-3xl border border-app-border bg-app-surface p-5 shadow-sm ${id ? "scroll-mt-24" : ""} ${className}`}
+    >
       {children}
     </div>
   );
